@@ -90,11 +90,13 @@ model EpisodeProject {
   uploadId    String?
   sourceETag  String?
   expiresAt   DateTime
+  purgedAt    DateTime?
   createdAt   DateTime        @default(now())
   renders     EpisodeRender[]
 
   @@index([ownerId, createdAt])
   @@index([expiresAt])
+  @@index([purgedAt, expiresAt])
 }
 
 model ShowTemplate {
@@ -132,4 +134,56 @@ model EpisodeRender {
   @@unique([projectId, requestId])
   @@index([projectId, createdAt])
   @@index([status, nextDispatchAt])
+}
+
+model EpisodeBillingAccount {
+  ownerId                    String                     @id
+  stripeCustomerId           String?                    @unique
+  stripeSubscriptionId       String?                    @unique
+  subscriptionStatus         String?
+  paidThrough                DateTime?
+  subscriptionEventCreatedAt DateTime?
+  createdAt                  DateTime                   @default(now())
+  updatedAt                  DateTime                   @updatedAt
+  grants                     EpisodeCreditGrant[]
+  reservations               EpisodeCreditReservation[]
+}
+
+model EpisodeCreditGrant {
+  id          String                    @id @default(uuid())
+  ownerId     String
+  source      String                    @unique
+  kind        String
+  credits     Int
+  remaining   Int
+  expiresAt   DateTime?
+  createdAt   DateTime                  @default(now())
+  account     EpisodeBillingAccount     @relation(fields: [ownerId], references: [ownerId], onDelete: Cascade)
+  allocations EpisodeCreditAllocation[]
+
+  @@index([ownerId, expiresAt])
+}
+
+model EpisodeCreditReservation {
+  renderId    String                    @id
+  ownerId     String
+  credits     Int
+  trialKey    String?                   @unique
+  status      String                    @default("RESERVED")
+  createdAt   DateTime                  @default(now())
+  account     EpisodeBillingAccount     @relation(fields: [ownerId], references: [ownerId], onDelete: Cascade)
+  allocations EpisodeCreditAllocation[]
+
+  @@index([ownerId])
+}
+
+model EpisodeCreditAllocation {
+  renderId    String
+  grantId     String
+  credits     Int
+  reservation EpisodeCreditReservation @relation(fields: [renderId], references: [renderId], onDelete: Cascade)
+  grant       EpisodeCreditGrant       @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@id([renderId, grantId])
+  @@index([grantId])
 }

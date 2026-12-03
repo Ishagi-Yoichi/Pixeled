@@ -11,6 +11,7 @@ import { ReadImageStatus } from "./contollers/Images/ReadImageStatus.js";
 import { IMAGE_UPLOAD_LIMITS } from "./contollers/Images/imageValidation.js";
 import { connectRabbitMQ } from "./utils/rabbitmq.js";
 import { episodeRouter } from "./contollers/episodes.js";
+import { billingRouter, billingWebhook } from "./contollers/billing.js";
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
@@ -39,6 +40,8 @@ app.post("/signup", authenticated, express.json(), Signup);
 app.post("/signin", authenticated, express.json(), SignIn);
 app.post("/upload", authenticated, upload.single("image"), Upload);
 app.get("/image/status/:id", authenticated, ReadImageStatus);
+app.post("/billing/webhook", express.raw({ type: "application/json", limit: "256kb" }), billingWebhook);
+app.use("/billing", authenticated, express.json({ limit: "8kb" }), billingRouter);
 app.use("/episodes", authenticated, express.json({ limit: "96kb" }), episodeRouter);
 
 app.get("/video", (_req, res) => {

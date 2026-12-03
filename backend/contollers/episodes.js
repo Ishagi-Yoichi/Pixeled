@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import prisma from "../lib/prisma.js";
 import {
-  EpisodeError, MAX_TRIAL_SOURCE_SECONDS, parseEpisodeSource, parseRender, parseTemplate, renderCreditCost,
+  EpisodeError, MAX_SOURCE_SECONDS, MAX_TRIAL_SOURCE_SECONDS, parseEpisodeSource, parseRender, parseTemplate, renderCreditCost,
 } from "../services/episodeSpec.js";
 import { abortUpload, beginUpload, finishUpload, signOutput, uploadParts } from "../services/episodeStorage.js";
+import {
+  EpisodeBillingError, finalizeEpisodeCredits, lockEpisodeBilling, readEpisodeBilling, reserveEpisodeCredits,
+} from "../services/episodeBilling.js";
 
 const dayMs = 24 * 60 * 60 * 1000;
 const active = ["PENDING", "PROCESSING"];
@@ -25,7 +28,9 @@ function handle(callback) {
     try {
       return await callback(req, res);
     } catch (error) {
-      if (error instanceof EpisodeError) return res.status(error.status).json({ error: error.message });
+      if (error instanceof EpisodeError || error instanceof EpisodeBillingError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       console.error("Episode request failed:", error.code || error.name);
       return res.status(500).json({ error: "The episode request could not be completed." });
     }
@@ -44,8 +49,11 @@ function renderWhere(req, project) {
   return { id: req.params.renderId, projectId: project.id };
 }
 
-export function lockEpisodeOwner(tx, ownerId) {
-  return tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${ownerId}, 0))`;
+function requireCloudAccess(access) {
+  if (!access.paid && !access.trialAvailable) {
+    throw new EpisodeError("Your cloud trial has been used. Choose a paid plan to continue.", 402);
+  }
+  if (access.paid && access.balance < 1) throw new EpisodeError("Top up your credits before starting another project.", 402);
 }
 
 episodeRouter.use((_req, res, next) => {
@@ -68,13 +76,16 @@ episodeRouter.post("/projects", handle(async (req, res) => {
   const id = randomUUID();
   const sourceKey = `episodes/${id}/source`;
   const project = await prisma.$transaction(async (tx) => {
-    await lockEpisodeOwner(tx, req.clerkUserId);
+    await lockEpisodeBilling(tx, req.clerkUserId);
+    const access = await readEpisodeBilling(tx, req.clerkUserId);
+    requireCloudAccess(access);
     const recent = await tx.episodeProject.count({
       where: { ownerId: req.clerkUserId, createdAt: { gte: new Date(Date.now() - dayMs) } },
     });
-    if (recent >= 5) throw new EpisodeError("Daily source upload limit reached.", 429);
+    if (recent >= (access.paid ? 10 : 3)) throw new EpisodeError("Daily source upload limit reached.", 429);
     return tx.episodeProject.create({
-      data: { ...source, id, sourceKey, ownerId: req.clerkUserId, expiresAt: new Date(Date.now() + dayMs) },
+      data: { ...source, id, sourceKey, ownerId: req.clerkUserId,
+        expiresAt: new Date(Date.now() + dayMs * (access.paid ? 30 : 1)) },
     });
   });
   const uploadId = await beginUpload(sourceKey, source.contentType);
@@ -117,7 +128,10 @@ episodeRouter.post("/templates", handle(async (req, res) => {
   const draft = parseTemplate(req.body);
   const template = await prisma.$transaction(async (tx) => {
     const ownerId = req.clerkUserId;
-    await lockEpisodeOwner(tx, ownerId);
+    await lockEpisodeBilling(tx, ownerId);
+    if (!(await readEpisodeBilling(tx, ownerId)).paid) {
+      throw new EpisodeError("Saving show templates requires paid access.", 402);
+    }
     const where = { ownerId_name: { ownerId, name: draft.name } };
     if (await tx.showTemplate.count({ where: { ownerId } }) >= 20 && !await tx.showTemplate.findUnique({ where })) {
       throw new EpisodeError("You can save up to 20 show templates.", 409);
@@ -141,27 +155,51 @@ episodeRouter.post("/projects/:projectId/renders", handle(async (req, res) => {
   const spec = parseRender(req.body);
   const render = await prisma.$transaction(async (tx) => {
     const ownerId = req.clerkUserId;
-    await lockEpisodeOwner(tx, ownerId);
+    await lockEpisodeBilling(tx, ownerId);
     const existing = await tx.episodeRender.findUnique({ where: { projectId_requestId: { projectId: project.id, requestId } },
       select: renderSelection });
     if (existing) return existing;
+    const access = await readEpisodeBilling(tx, ownerId);
+    requireCloudAccess(access);
     const inFlight = await tx.episodeRender.count({
       where: { project: { ownerId }, status: { in: active } },
     });
-    if (inFlight >= 1) throw new EpisodeError("Wait for your active render to finish.", 409);
-    if (spec.clips.length > 1 || spec.formats.join() !== "vertical") {
-      throw new EpisodeError("The pilot supports one vertical clip per render.");
+    if (inFlight >= (access.paid ? 2 : 1)) throw new EpisodeError("Wait for an active render to finish.", 409);
+    if (!access.paid) {
+      if (spec.clips.length > 1 || spec.formats.join() !== "vertical" || templateId) {
+        throw new EpisodeError("The free trial includes one vertical clip at 720p.");
+      }
+      const today = new Date(Date.now() - dayMs);
+      const attempts = await tx.episodeRender.count({
+        where: { project: { ownerId }, resolution: 720, createdAt: { gte: today } },
+      });
+      if (attempts >= 3) throw new EpisodeError("Daily trial render limit reached.", 429);
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('pixeled-episode-admission'), 0)`;
+      const trialCount = await tx.episodeRender.count({ where: { resolution: 720, createdAt: { gte: today } } });
+      const trialLimit = Number(process.env.EPISODE_DAILY_TRIAL_LIMIT || 25);
+      if (trialCount >= trialLimit || !Number.isSafeInteger(trialLimit) || trialLimit < 1) {
+        throw new EpisodeError("The trial queue reached its daily limit. Try again tomorrow.", 429);
+      }
     }
     const storedTemplate = templateId ? await tx.showTemplate.findFirst({
       where: { id: templateId, ownerId }, select: { name: true, showName: true, accent: true },
     }) : null;
     if (templateId && !storedTemplate) throw new EpisodeError("Show template not found.", 404);
     const template = storedTemplate || { name: "Default", showName: "", accent: "#FBBF24" };
-    return tx.episodeRender.create({
-      data: { projectId: project.id, requestId, ...spec, template, resolution: 720,
-        maxSourceSeconds: MAX_TRIAL_SOURCE_SECONDS, credits: renderCreditCost(spec) },
+    const credits = access.paid ? renderCreditCost(spec) : 0;
+    const created = await tx.episodeRender.create({
+      data: { projectId: project.id, requestId, ...spec, template, resolution: access.paid ? 1080 : 720,
+        maxSourceSeconds: access.paid ? MAX_SOURCE_SECONDS : MAX_TRIAL_SOURCE_SECONDS,
+        credits, priority: access.paid },
       select: renderSelection,
     });
+    await reserveEpisodeCredits(tx, { ownerId, renderId: created.id, credits, paid: access.paid });
+    if (access.paid) {
+      await tx.episodeProject.update({
+        where: { id: project.id }, data: { expiresAt: new Date(Date.now() + 30 * dayMs) },
+      });
+    }
+    return created;
   });
   return res.status(202).json(render);
 }));
@@ -187,9 +225,14 @@ episodeRouter.get("/projects/:projectId/renders/:renderId/download/:filename", h
 
 episodeRouter.post("/projects/:projectId/renders/:renderId/cancel", handle(async (req, res) => {
   const project = await ownedProject(req);
-  const changed = await prisma.episodeRender.updateMany({
-    where: { ...renderWhere(req, project), status: { in: active } },
-    data: { status: "CANCELED", processingToken: null },
+  const changed = await prisma.$transaction(async (tx) => {
+    await lockEpisodeBilling(tx, req.clerkUserId);
+    const result = await tx.episodeRender.updateMany({
+      where: { ...renderWhere(req, project), status: { in: active } },
+      data: { status: "CANCELED", processingToken: null },
+    });
+    if (result.count) await finalizeEpisodeCredits(tx, req.params.renderId, { refund: true });
+    return result;
   });
   if (!changed.count) throw new EpisodeError("This render is no longer active.", 409);
   return res.json({ status: "CANCELED" });

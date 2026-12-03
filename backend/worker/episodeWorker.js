@@ -8,9 +8,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ZipArchive } from "archiver";
 import prisma from "../lib/prisma.js";
 import { EpisodeError } from "../services/episodeSpec.js";
+import { finalizeEpisodeCredits, lockEpisodeBilling } from "../services/episodeBilling.js";
 import { downloadSource, saveOutput } from "../services/episodeStorage.js";
 import { probeSource, renderClip } from "../services/nativeVideo.js";
 import { consumeQueue, publishToQueue } from "../utils/rabbitmq.js";
+import { runEpisodeRetention } from "./episodeRetention.js";
 
 const QUEUE = "episode_renders";
 const MAX_ATTEMPTS = 3;
@@ -27,6 +29,7 @@ function activeProject(now = new Date()) {
 }
 
 async function recoverJobs() {
+  let dispatchCount = 0;
   for (;;) {
     try {
       const now = new Date();
@@ -36,8 +39,10 @@ async function recoverJobs() {
           nextDispatchAt: { lte: now },
           project: activeProject(now),
         },
-        orderBy: { nextDispatchAt: "asc" },
-        take: 10,
+        orderBy: process.env.EPISODE_PRIORITY_SCHEDULING === "true" && dispatchCount % 5 !== 4
+          ? [{ priority: "desc" }, { nextDispatchAt: "asc" }]
+          : { nextDispatchAt: "asc" },
+        take: 1,
         select: { id: true, status: true, processingToken: true, nextDispatchAt: true },
       });
 
@@ -61,6 +66,7 @@ async function recoverJobs() {
           });
           break;
         }
+        dispatchCount += 1;
       }
     } catch (error) {
       console.error("Episode dispatch failed:", error.code || error.name);
@@ -137,9 +143,18 @@ function isTransient(error) {
 }
 
 async function finishRender(where, status, values = {}) {
-  return prisma.episodeRender.updateMany({
-    where,
-    data: { ...values, status, processingToken: null },
+  const data = { ...values, status, processingToken: null };
+  if (status === "PENDING") return prisma.episodeRender.updateMany({ where, data });
+  return prisma.$transaction(async (tx) => {
+    const render = await tx.episodeRender.findUnique({
+      where: { id: where.id },
+      select: { project: { select: { ownerId: true } } },
+    });
+    if (!render) return { count: 0 };
+    await lockEpisodeBilling(tx, render.project.ownerId);
+    const changed = await tx.episodeRender.updateMany({ where, data });
+    if (changed.count) await finalizeEpisodeCredits(tx, where.id, { refund: status !== "COMPLETED" });
+    return changed;
   });
 }
 
@@ -267,4 +282,8 @@ function processDelivery(message) {
   return done;
 }
 
-await Promise.all([recoverJobs(), consumeQueue(QUEUE, processDelivery, { prefetch: 1 })]);
+await Promise.all([
+  recoverJobs(),
+  consumeQueue(QUEUE, processDelivery, { prefetch: 1 }),
+  runEpisodeRetention(),
+]);
