@@ -1,441 +1,176 @@
-/**
- * ffmpegUtils.js
- * Optimized FFmpeg-WASM helpers for low-spec / mobile environments.
- *
- * Design rules applied throughout:
- *  - -threads 1          : WASM is single-threaded; more threads inflate peak heap.
- *  - -deadline realtime  : skips expensive RD loops; halves peak memory for libvpx.
- *  - -cpu-used 8         : fastest libvpx preset, negligible quality loss for browser use.
- *  - scale before encode : resolves the #1 cause of OOM on long clips.
- *  - delete VFS files immediately after reading: every undeleted file sits in WASM heap.
- *  - chunked thumb loop  : avoids accumulating all frames in memory at once.
- */
+const CORE_URL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
+const MAX_BYTES = 100 * 1024 * 1024;
+const LOCAL_TIMEOUT_MS = 180_000;
+const jobs = new WeakMap();
 
-import { fetchFile, toBlobURL } from "@ffmpeg/util";
-
-const CDN = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
-const MAX_SIZE_MB = 100; // raised — chunking makes this safe
-
-// ─── Shared loader ────────────────────────────────────────────────────────────
-
-export async function loadFFmpeg(ffmpeg, onStatus) {
+async function loadFFmpeg(ffmpeg, onStatus, signal) {
   if (ffmpeg.loaded) return;
   onStatus?.("Loading FFmpeg core…");
-  const [coreURL, wasmURL] = await Promise.all([
-    toBlobURL(`${CDN}/ffmpeg-core.js`, "text/javascript"),
-    toBlobURL(`${CDN}/ffmpeg-core.wasm`, "application/wasm"),
+  const assetUrl = async (name, type) => {
+    const response = await fetch(`${CORE_URL}/${name}`, { signal });
+    if (!response.ok) throw new Error("The local video engine could not load.");
+    return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+  };
+  const assets = await Promise.allSettled([
+    assetUrl("ffmpeg-core.js", "text/javascript"),
+    assetUrl("ffmpeg-core.wasm", "application/wasm"),
   ]);
-  await ffmpeg.load({ coreURL, wasmURL });
-}
-
-function checkSize(file) {
-  if (file.size > MAX_SIZE_MB * 1024 * 1024) {
-    throw new Error(`File too large. Max ${MAX_SIZE_MB} MB.`);
-  }
-}
-
-/** Write input, run command, read output, clean up — all in one safe wrapper. */
-async function runJob(
-  ffmpeg,
-  inputFile,
-  inputName,
-  outputName,
-  args,
-  mimeType,
-) {
-  const inputData = await fetchFile(inputFile);
-  await ffmpeg.writeFile(inputName, inputData);
-
-  await ffmpeg.exec(args);
-
-  const data = await ffmpeg.readFile(outputName);
-  const url = URL.createObjectURL(new Blob([data.buffer], { type: mimeType }));
-
-  await safeDelete(ffmpeg, inputName);
-  await safeDelete(ffmpeg, outputName);
-
-  return url;
-}
-
-async function safeDelete(ffmpeg, name) {
   try {
-    await ffmpeg.deleteFile(name);
-  } catch (_) {
-    /* ignorable */
+    const failed = assets.find((asset) => asset.status === "rejected");
+    if (failed) throw failed.reason;
+    signal.throwIfAborted();
+    await ffmpeg.load({ coreURL: assets[0].value, wasmURL: assets[1].value });
+  } finally {
+    for (const asset of assets) {
+      if (asset.status === "fulfilled") URL.revokeObjectURL(asset.value);
+    }
   }
 }
 
-// ─── 1. FORMAT CONVERSION ─────────────────────────────────────────────────────
-/**
- * Converts any video to WebM/VP8 with minimal memory overhead.
- *
- * Key opts:
- *  - scale=640:-2       : pre-scale to 640 wide (even height). Cuts frame buffer 4×.
- *  - -deadline realtime : fastest VP8 mode; avoids multi-pass RD that spikes heap.
- *  - -cpu-used 8        : skip exhaustive motion search.
- *  - -row-mt 1          : row-level parallelism without full-frame buffering.
- *  - -crf 35 -b:v 0     : CRF mode (constant quality), no bitrate target = no VBR buffer.
- */
-export async function convertVideo(ffmpeg, file, onStatus) {
-  checkSize(file);
-  await loadFFmpeg(ffmpeg, onStatus);
-  onStatus?.("Converting…");
-
-  const url = await runJob(
-    ffmpeg,
-    file,
-    "input.mp4",
-    "output.webm",
-    [
-      "-threads",
-      "1",
-      "-i",
-      "input.mp4",
-      "-vf",
-      "scale=640:-2", // downscale first — biggest memory win
-      "-c:v",
-      "libvpx",
-      "-crf",
-      "35",
-      "-b:v",
-      "0", // CRF mode: no bitrate buffer
-      "-deadline",
-      "realtime", // skip expensive RD decisions
-      "-cpu-used",
-      "8",
-      "-row-mt",
-      "1",
-      "-tile-columns",
-      "1",
-      "-c:a",
-      "libvorbis",
-      "-q:a",
-      "4",
-      "-ar",
-      "44100", // normalise sample rate
-      "output.webm",
-    ],
-    "video/webm",
-  );
-
-  onStatus?.("Done!");
-  return url;
+export function cancelLocalVideo(ffmpeg) {
+  const job = jobs.get(ffmpeg);
+  if (!job) return;
+  jobs.delete(ffmpeg);
+  job.aborter.abort(new Error("Processing canceled."));
+  ffmpeg.terminate();
 }
 
-// ─── 2. THUMBNAIL EXTRACTION ──────────────────────────────────────────────────
-/**
- * Extracts frames at a given interval, processing in batches of `batchSize`
- * to cap peak memory. Returns array of { url, timestamp }.
- *
- * Key opts:
- *  - select filter      : discards frames before decode buffer fills (safer than fps=).
- *  - scale=480:-2       : small output; thumbnails don't need full resolution.
- *  - -vsync vfr         : required with select filter (not vsync 2).
- *  - -frames:v N        : hard cap per batch prevents heap overflow.
- *  - delete immediately : each JPEG stays in WASM heap until deleted.
- */
-export async function extractThumbnails(
-  ffmpeg,
-  file,
-  intervalSec = 3,
-  onStatus,
-  batchSize = 8, // process this many frames at a time
-) {
-  checkSize(file);
-  await loadFFmpeg(ffmpeg, onStatus);
+async function run(ffmpeg, file, onStatus, task) {
+  if (!file?.size || file.size > MAX_BYTES) throw new Error("Choose a video up to 100 MiB.");
+  if (jobs.has(ffmpeg)) throw new Error("Another local video job is already running.");
 
-  const inputData = await fetchFile(file);
-  await ffmpeg.writeFile("input.mp4", inputData);
-
-  // Probe duration via a near-instant stream copy to /dev/null substitute.
-  // FFmpeg prints duration in stderr but we can't read it in WASM easily,
-  // so we estimate from file size at ~1 MB/s as a safe fallback, then
-  // cap total frames to avoid runaway extraction.
-  const estimatedDuration = Math.max(10, (file.size / (1024 * 1024)) * 8);
-  const maxFrames = Math.min(50, Math.floor(estimatedDuration / intervalSec));
-
-  const results = [];
-
-  for (let batch = 0; batch * batchSize < maxFrames; batch++) {
-    const startFrame = batch * batchSize;
-    const seekSec = startFrame * intervalSec;
-    const framesToGet = Math.min(batchSize, maxFrames - startFrame);
-
-    onStatus?.(
-      `Extracting frames ${startFrame + 1}–${startFrame + framesToGet}…`,
-    );
-
-    // selectExpr picks every Nth frame using PTS-based selection.
-    // We use -ss to seek cheaply then select within the segment.
-    const selectExpr =
-      intervalSec === 1
-        ? "eq(pict_type\\,I)" // keyframes only for 1s intervals
-        : `not(mod(n\\,${Math.round(intervalSec * 25)}))`; // every N frames (assume 25fps base)
-
-    try {
-      await ffmpeg.exec([
-        "-threads",
-        "1",
-        "-ss",
-        String(seekSec),
-        "-i",
-        "input.mp4",
-        "-vf",
-        `select='${selectExpr}',scale=480:-2`,
-        "-vsync",
-        "vfr", // required with select filter
-        "-q:v",
-        "8", // JPEG quality; 8 = good thumbnail, low RAM
-        "-frames:v",
-        String(framesToGet),
-        `thumb_${batch}_%03d.jpg`,
-      ]);
-    } catch (e) {
-      console.warn(
-        `Batch ${batch} exec error (partial results ok):`,
-        e.message,
-      );
-    }
-
-    // Read and immediately delete each file
-    for (let i = 1; i <= framesToGet; i++) {
-      const name = `thumb_${batch}_${String(i).padStart(3, "0")}.jpg`;
-      try {
+  const aborter = new AbortController();
+  const job = { aborter };
+  const { signal } = aborter;
+  jobs.set(ffmpeg, job);
+  const outputs = [];
+  const temporaryFiles = new Set(["source"]);
+  try {
+    await loadFFmpeg(ffmpeg, onStatus, signal);
+    signal.throwIfAborted();
+    const input = new Uint8Array(await file.arrayBuffer());
+    signal.throwIfAborted();
+    await ffmpeg.writeFile("source", input);
+    const context = {
+      async exec(args, inputOptions = []) {
+        signal.throwIfAborted();
+        return ffmpeg.exec(["-threads", "1", ...inputOptions, "-i", "source", ...args], LOCAL_TIMEOUT_MS);
+      },
+      async output(name, type) {
+        temporaryFiles.add(name);
         const data = await ffmpeg.readFile(name);
-        const url = URL.createObjectURL(
-          new Blob([data.buffer], { type: "image/jpeg" }),
-        );
-        const timestamp = seekSec + (i - 1) * intervalSec;
-        results.push({ url, timestamp, name });
-        await safeDelete(ffmpeg, name); // free heap immediately
-      } catch (_) {
-        // frame wasn't produced (end of video) — stop this batch
-        break;
+        signal.throwIfAborted();
+        const url = URL.createObjectURL(new Blob([data], { type }));
+        outputs.push(url);
+        return url;
+      },
+      temporaryFiles,
+    };
+    const result = await task(context);
+    signal.throwIfAborted();
+    onStatus?.("Done.");
+    return result;
+  } catch (error) {
+    for (const url of outputs) URL.revokeObjectURL(url);
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    if (jobs.get(ffmpeg) === job) {
+      try {
+        await Promise.allSettled([...temporaryFiles].map((name) => ffmpeg.deleteFile(name)));
+      } finally {
+        if (jobs.get(ffmpeg) === job) jobs.delete(ffmpeg);
       }
     }
-
-    // If we got fewer frames than requested, we've hit end-of-video
-    if (results.length < startFrame + framesToGet) break;
   }
-
-  await safeDelete(ffmpeg, "input.mp4");
-
-  if (results.length === 0)
-    throw new Error("No thumbnails could be extracted.");
-  onStatus?.(`Extracted ${results.length} frames.`);
-  return results;
 }
 
-// ─── 3. VIDEO TRIMMING ────────────────────────────────────────────────────────
-/**
- * Trims a video between startSec and endSec.
- *
- * Fast path: -c copy (stream copy, zero decode, milliseconds, no memory spike).
- * This is keyframe-accurate. For frame-accurate trim pass accurate=true to
- * re-encode only the trimmed segment (still fast since segment is short).
- *
- * Key opts:
- *  - -ss before -i      : fast seek; avoids decoding leading frames.
- *  - -t duration        : output duration (more reliable than -to in all ffmpeg builds).
- *  - -c copy            : no decode/encode — the lowest-overhead operation possible.
- */
-export async function trimVideo(
-  ffmpeg,
-  file,
-  startSec,
-  endSec,
-  onStatus,
-  accurate = false,
-) {
-  checkSize(file);
-  if (endSec <= startSec) throw new Error("End time must be after start time.");
-  await loadFFmpeg(ffmpeg, onStatus);
-  onStatus?.("Trimming…");
-
-  const duration = endSec - startSec;
-
-  const args = accurate
-    ? [
-        "-threads",
-        "1",
-        "-ss",
-        String(startSec),
-        "-i",
-        "input.mp4",
-        "-t",
-        String(duration),
-        "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2", // ensure even dims for codec
-        "-c:v",
-        "libvpx",
-        "-deadline",
-        "realtime",
-        "-cpu-used",
-        "8",
-        "-crf",
-        "33",
-        "-b:v",
-        "0",
-        "-c:a",
-        "libvorbis",
-        "-q:a",
-        "4",
-        "output.webm",
-      ]
-    : [
-        // Stream copy: fastest possible, no memory spike
-        "-ss",
-        String(startSec),
-        "-i",
-        "input.mp4",
-        "-t",
-        String(duration),
-        "-c",
-        "copy",
-        "-avoid_negative_ts",
-        "make_zero",
-        "output.mp4",
-      ];
-
-  const outName = accurate ? "output.webm" : "output.mp4";
-  const mime = accurate ? "video/webm" : "video/mp4";
-
-  const url = await runJob(ffmpeg, file, "input.mp4", outName, args, mime);
-  onStatus?.("Done!");
-  return url;
+async function checked(result) {
+  if ((await result) !== 0) throw new Error("FFmpeg could not complete the job. Try a shorter clip or a different format.");
 }
 
-// ─── 4. VIDEO COMPRESSION ─────────────────────────────────────────────────────
-/**
- * Compresses video with aggressive settings tuned for size reduction on low-spec.
- *
- * Compression levers (ordered by impact):
- *   1. Resolution scale (biggest win — halving res = 4× fewer pixels to encode)
- *   2. Frame rate reduction (fps=24 from 60 = 2.5× fewer frames)
- *   3. CRF value (higher = more compression, lower quality)
- *   4. -deadline realtime (no two-pass, no look-ahead buffer)
- *
- * @param {number} quality  1–3: 1=aggressive (smallest), 2=balanced, 3=light
- */
-export async function compressVideo(ffmpeg, file, onStatus, quality = 2) {
-  checkSize(file);
-  await loadFFmpeg(ffmpeg, onStatus);
-  onStatus?.("Compressing…");
+const realtime = ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "0"];
+const vorbis = ["-c:a", "libvorbis", "-q:a", "4"];
 
-  const presets = {
-    1: { scale: 360, fps: 20, crf: 50 }, // aggressive: ~85% size reduction
-    2: { scale: 480, fps: 24, crf: 40 }, // balanced:   ~65% size reduction
-    3: { scale: 640, fps: 30, crf: 33 }, // light:      ~40% size reduction
-  };
-  const { scale, fps, crf } = presets[quality] ?? presets[2];
-
-  const url = await runJob(
-    ffmpeg,
-    file,
-    "input.mp4",
-    "output.webm",
-    [
-      "-threads",
-      "1",
-      "-i",
-      "input.mp4",
-      "-vf",
-      `scale=${scale}:-2,fps=${fps}`, // resolution + fps together in one filter
-      "-c:v",
-      "libvpx",
-      "-crf",
-      String(crf),
-      "-b:v",
-      "0",
-      "-deadline",
-      "realtime",
-      "-cpu-used",
-      "8",
-      "-row-mt",
-      "1",
-      "-c:a",
-      "libvorbis",
-      "-q:a",
-      "3",
-      "-ar",
-      "44100",
-      "output.webm",
-    ],
-    "video/webm",
-  );
-
-  onStatus?.("Done!");
-  return url;
+export function convertVideo(ffmpeg, file, onStatus) {
+  return run(ffmpeg, file, onStatus, async ({ exec, output, temporaryFiles }) => {
+    onStatus?.("Converting to WebM…");
+    temporaryFiles.add("converted.webm");
+    await checked(exec(["-vf", "scale='trunc(min(640,iw)/2)*2':-2", ...realtime,
+      "-crf", "35", ...vorbis, "converted.webm"]));
+    return output("converted.webm", "video/webm");
+  });
 }
 
-// ─── 5. AUDIO EXTRACTION ──────────────────────────────────────────────────────
-/**
- * Extracts audio track from video.
- *
- * Fast path: -c:a copy (stream copy, no decode of either stream).
- * Re-encode path: used when source codec isn't Vorbis/Opus (e.g. AAC from MP4).
- *
- * Key opts:
- *  - -vn                : discard video stream immediately; prevents video decode.
- *  - -c:a copy          : zero re-encode; fastest possible, no quality loss.
- *  - -c:a libvorbis     : fallback re-encode (AAC → Vorbis); audio-only = tiny heap.
- */
-export async function extractAudio(ffmpeg, file, onStatus, reencode = false) {
-  checkSize(file);
-  await loadFFmpeg(ffmpeg, onStatus);
-  onStatus?.("Extracting audio…");
+export function extractThumbnails(ffmpeg, file, interval = 3, onStatus) {
+  if (!Number.isFinite(interval) || interval < 1 || interval > 60) {
+    throw new Error("Choose a frame interval from 1 to 60 seconds.");
+  }
+  return run(ffmpeg, file, onStatus, async ({ exec, output, temporaryFiles }) => {
+    onStatus?.("Extracting up to 50 frames…");
+    const timestamps = [];
+    const onLog = ({ message }) => {
+      const time = /\bpts_time:\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(message);
+      if (message.includes("showinfo") && time) timestamps.push(Number(time[1]));
+    };
+    ffmpeg.on("log", onLog);
+    for (let i = 1; i <= 50; i++) temporaryFiles.add(`frame-${String(i).padStart(3, "0")}.jpg`);
+    try {
+      await checked(exec(["-loglevel", "info", "-an",
+        "-vf", `setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,${interval})',showinfo,scale='trunc(min(480,iw)/2)*2':-2`,
+        "-fps_mode", "vfr", "-frames:v", "50", "-q:v", "8", "frame-%03d.jpg"]));
+    } finally {
+      ffmpeg.off("log", onLog);
+    }
+    const files = (await ffmpeg.listDir(".")).map(({ name }) => name).filter((name) => /^frame-\d{3}\.jpg$/.test(name)).sort();
+    if (!files.length || timestamps.length < files.length) throw new Error("Could not determine the timestamps for extracted frames.");
+    const frames = [];
+    for (const [index, name] of files.entries()) {
+      frames.push({ name, timestamp: timestamps[index], url: await output(name, "image/jpeg") });
+    }
+    return frames;
+  });
+}
 
-  const [outName, mime, audioArgs] = reencode
-    ? [
-        "output.ogg",
-        "audio/ogg",
-        ["-vn", "-c:a", "libvorbis", "-q:a", "5", "-ar", "44100"],
-      ]
-    : [
-        "output.ogg",
-        "audio/ogg",
-        ["-vn", "-c:a", "copy"], // stream copy — near-instant
-      ];
+export function trimVideo(ffmpeg, file, start, end, onStatus, accurate = false) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+    throw new Error("Choose a valid start and end time.");
+  }
+  return run(ffmpeg, file, onStatus, async ({ exec, output, temporaryFiles }) => {
+    onStatus?.("Trimming…");
+    const name = accurate ? "trimmed.webm" : "trimmed.mp4";
+    temporaryFiles.add(name);
+    const encode = accurate ? ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      ...realtime, "-crf", "33", ...vorbis] : ["-c", "copy", "-avoid_negative_ts", "make_zero"];
+    await checked(exec(["-t", String(end - start), ...encode, name], ["-ss", String(start)]));
+    return output(name, accurate ? "video/webm" : "video/mp4");
+  });
+}
 
-  // We wrap manually here because stream copy may fail if container mismatch;
-  // fall back to re-encode automatically.
-  const inputData = await fetchFile(file);
-  await ffmpeg.writeFile("input.mp4", inputData);
+export function compressVideo(ffmpeg, file, onStatus, quality = 2) {
+  const { width, fps, crf } = [
+    { width: 360, fps: 20, crf: 50 },
+    { width: 480, fps: 24, crf: 40 },
+    { width: 640, fps: 30, crf: 33 },
+  ][quality - 1] ?? { width: 480, fps: 24, crf: 40 };
+  return run(ffmpeg, file, onStatus, async ({ exec, output, temporaryFiles }) => {
+    onStatus?.("Compressing…");
+    temporaryFiles.add("compressed.webm");
+    await checked(exec(["-vf", `scale='trunc(min(${width},iw)/2)*2':-2,fps=${fps}`,
+      ...realtime, "-crf", String(crf), ...vorbis, "compressed.webm"]));
+    return output("compressed.webm", "video/webm");
+  });
+}
 
-  try {
-    await ffmpeg.exec([
-      "-threads",
-      "1",
-      "-i",
-      "input.mp4",
-      ...audioArgs,
-      outName,
-    ]);
-  } catch (_) {
-    // Stream copy failed (e.g. AAC in MP4) — fall back to libvorbis re-encode
+export function extractAudio(ffmpeg, file, onStatus, reencode = false) {
+  return run(ffmpeg, file, onStatus, async ({ exec, output, temporaryFiles }) => {
+    onStatus?.("Extracting audio…");
+    temporaryFiles.add("audio.ogg");
+    if (!reencode && (await exec(["-vn", "-c:a", "copy", "audio.ogg"])) === 0) {
+      return output("audio.ogg", "audio/ogg");
+    }
     onStatus?.("Re-encoding audio…");
-    await ffmpeg.exec([
-      "-threads",
-      "1",
-      "-i",
-      "input.mp4",
-      "-vn",
-      "-c:a",
-      "libvorbis",
-      "-q:a",
-      "5",
-      "-ar",
-      "44100",
-      outName,
-    ]);
-  }
-
-  const data = await ffmpeg.readFile(outName);
-  const url = URL.createObjectURL(new Blob([data.buffer], { type: mime }));
-
-  await safeDelete(ffmpeg, "input.mp4");
-  await safeDelete(ffmpeg, outName);
-
-  onStatus?.("Done!");
-  return url;
+    await checked(exec(["-vn", ...vorbis, "audio.ogg"]));
+    return output("audio.ogg", "audio/ogg");
+  });
 }

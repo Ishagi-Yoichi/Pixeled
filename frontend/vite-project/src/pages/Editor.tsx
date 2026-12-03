@@ -74,9 +74,11 @@ export default function EditorPage() {
           </h1>
 
           <p className="mt-6 text-zinc-500 text-lg leading-relaxed">
-            Professional-grade browser tools for video and image editing —
-            crafted with a calm, distraction-free workflow.
+            Create an episode pack in the cloud or make quick edits with the video and image tools.
           </p>
+          <Link to="/editor/episodes" className="mt-6 inline-flex rounded-full bg-amber-400 px-6 py-3 font-semibold text-black">
+            Open Episode Studio
+          </Link>
         </div>
 
         {/* Cards */}

@@ -8,13 +8,11 @@ generator client {
   output   = "../generated/client"
 }
 
-
-
 // schema.prisma
 
 datasource db {
   provider = "postgresql"
-  }
+}
 
 enum ImageStatus {
   PENDING
@@ -23,48 +21,169 @@ enum ImageStatus {
   FAILED
 }
 
-model Users{
-  id Int @id @default(autoincrement())
-  clerk_id String @unique
-  email String @unique
+model Users {
+  id        Int      @id @default(autoincrement())
+  clerk_id  String   @unique
+  email     String   @unique
   createdAt DateTime @default(now())
 }
 
 model Image {
-  id              String         @id @default(uuid())
-  key             String         @unique // Original file key in Filebase
-  filename        String
-  contentType     String
-  size            Int
-  status          ImageStatus    @default(PENDING)
-  
+  id          String      @id @default(uuid())
+  key         String      @unique // Original file key in Filebase
+  filename    String
+  contentType String
+  size        Int
+  status      ImageStatus @default(PENDING)
+
   // Transformation "Intent" (Captured from your ImageState)
-  rotation        Int            @default(0)
-  width           Int?
-  height          Int?
-  sharpness       Int            @default(0)
-  exportFormat    String         @default("png")
-  exportQuality   Int            @default(92)
-  grayscale       Boolean        @default(false)
-  blur            Int            @default(0)
-  brightness      Int            @default(100)
-  contrast        Int            @default(100)
-  flipHorizontal  Boolean        @default(false)
-  flipVertical    Boolean        @default(false)
+  rotation       Int     @default(0)
+  width          Int?
+  height         Int?
+  sharpness      Int     @default(0)
+  exportFormat   String  @default("png")
+  exportQuality  Int     @default(92)
+  grayscale      Boolean @default(false)
+  blur           Int     @default(0)
+  brightness     Int     @default(100)
+  contrast       Int     @default(100)
+  flipHorizontal Boolean @default(false)
+  flipVertical   Boolean @default(false)
 
   // Relationships
-  versions        ImageVersion[]
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
-  ownerId         String?        // Link to your User ID
+  versions           ImageVersion[]
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  ownerId            String? // Verified Clerk user ID. Historical anonymous uploads have no owner.
+  processingAttempts Int            @default(0)
+  nextDispatchAt     DateTime       @default(now())
+  processingToken    String?
+
+  @@index([status, nextDispatchAt])
 }
 
 model ImageVersion {
   id        String   @id @default(uuid())
-  type      String   // "thumbnail", "transformed", "display"
+  type      String // "thumbnail", "transformed", "display"
   key       String   @unique
-  url       String   // The URL returned from Filebase/S3
+  url       String // Legacy field. Sign the object key after authorizing the request.
   imageId   String
   image     Image    @relation(fields: [imageId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
+}
+
+enum EpisodeStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELED
+}
+
+model EpisodeProject {
+  id          String          @id @default(uuid())
+  ownerId     String
+  title       String
+  sourceKey   String          @unique
+  contentType String
+  size        Int
+  uploadId    String?
+  sourceETag  String?
+  expiresAt   DateTime
+  purgedAt    DateTime?
+  createdAt   DateTime        @default(now())
+  renders     EpisodeRender[]
+
+  @@index([ownerId, createdAt])
+  @@index([expiresAt])
+  @@index([purgedAt, expiresAt])
+}
+
+model ShowTemplate {
+  id        String   @id @default(uuid())
+  ownerId   String
+  name      String
+  showName  String
+  accent    String
+  createdAt DateTime @default(now())
+
+  @@unique([ownerId, name])
+}
+
+model EpisodeRender {
+  id                 String         @id @default(uuid())
+  projectId          String
+  project            EpisodeProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestId          String
+  status             EpisodeStatus  @default(PENDING)
+  clips              Json
+  formats            Json
+  template           Json
+  resolution         Int
+  maxSourceSeconds   Int
+  credits            Int
+  priority           Boolean        @default(false)
+  progress           Int            @default(0)
+  error              String?
+  outputs            Json?
+  processingToken    String?
+  processingAttempts Int            @default(0)
+  nextDispatchAt     DateTime       @default(now())
+  createdAt          DateTime       @default(now())
+
+  @@unique([projectId, requestId])
+  @@index([projectId, createdAt])
+  @@index([status, nextDispatchAt])
+}
+
+model EpisodeBillingAccount {
+  ownerId                    String                     @id
+  stripeCustomerId           String?                    @unique
+  stripeSubscriptionId       String?                    @unique
+  subscriptionStatus         String?
+  paidThrough                DateTime?
+  subscriptionEventCreatedAt DateTime?
+  createdAt                  DateTime                   @default(now())
+  updatedAt                  DateTime                   @updatedAt
+  grants                     EpisodeCreditGrant[]
+  reservations               EpisodeCreditReservation[]
+}
+
+model EpisodeCreditGrant {
+  id          String                    @id @default(uuid())
+  ownerId     String
+  source      String                    @unique
+  kind        String
+  credits     Int
+  remaining   Int
+  expiresAt   DateTime?
+  createdAt   DateTime                  @default(now())
+  account     EpisodeBillingAccount     @relation(fields: [ownerId], references: [ownerId], onDelete: Cascade)
+  allocations EpisodeCreditAllocation[]
+
+  @@index([ownerId, expiresAt])
+}
+
+model EpisodeCreditReservation {
+  renderId    String                    @id
+  ownerId     String
+  credits     Int
+  trialKey    String?                   @unique
+  status      String                    @default("RESERVED")
+  createdAt   DateTime                  @default(now())
+  account     EpisodeBillingAccount     @relation(fields: [ownerId], references: [ownerId], onDelete: Cascade)
+  allocations EpisodeCreditAllocation[]
+
+  @@index([ownerId])
+}
+
+model EpisodeCreditAllocation {
+  renderId    String
+  grantId     String
+  credits     Int
+  reservation EpisodeCreditReservation @relation(fields: [renderId], references: [renderId], onDelete: Cascade)
+  grant       EpisodeCreditGrant       @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@id([renderId, grantId])
+  @@index([grantId])
 }

@@ -1,149 +1,17 @@
-# Pixeled — Image & Video Processing Made Simple
+# Pixeled
 
-Pixeled is a lightweight, browser-based media processing tool that allows users to convert videos, extract frames, generate thumbnails, and perform various image/video transformations — all powered by FFmpeg WebAssembly running directly inside the browser.
-No backend required. No uploads. Completely local.
+Pixeled turns podcast and interview recordings into episode packs. Pick a cut, enter timed captions, and download a captioned MP4, cover image, post copy, and optional SRT. Creator accounts can save show templates and export vertical, square, and landscape variants.
 
- ## Features
-🔹 Video Conversion
+## What runs where
 
-Convert videos (e.g., MP4 → WebM) directly in the browser using FFmpeg WASM.
+- **Local video tools** trim, convert, compress, extract frames, and extract audio in the browser using ffmpeg.wasm. They operate on files up to 100 MiB and do not upload them.
+- **Cloud image exports** use Sharp on a separate worker. The editing preview stays in the browser. The original is uploaded when you export.
+- **Episode Studio** uploads footage directly to private object storage and runs native FFmpeg in the background. Sign in to reopen a project, check its status, or download a completed pack.
 
-🔹 Thumbnail Extraction
+## Development
 
-Generate image thumbnails from videos:
+The React/Vite frontend is in `frontend/vite-project`. Use `npm ci` and `npm run dev` there. Set `VITE_CLERK_PUBLISHABLE_KEY` and `VITE_API_BASE_URL` for your environment.
 
-Extract a single frame
+The Express API and workers are in `backend`. See the [deployment guide](backend/README.md) for PostgreSQL migrations, RabbitMQ, object storage, native FFmpeg, Stripe, and the cloud feature flag.
 
-Extract thumbnails at regular intervals (e.g., every 3 seconds)
-
-Low-resolution fast extraction for performance
-
-🔹 100% Local Processing
-
-All conversions happen inside your browser.
-Your files never leave your computer.
-
-🔹 Downloadable Output
-
-Download generated WebM videos and extracted images with one click.
-
-🔹 Modern UI
-
-Clean, minimal UI built using React + Tailwind CSS.
-
-## Tech Stack
-
-React — UI and component structure
-
-Vite — Lightning-fast development environment
-
-Tailwind CSS — Utility-first styling
-
-FFmpeg WebAssembly (@ffmpeg/ffmpeg) — Media processing
-
-JavaScript / TypeScript (optional)
-
-## Installation
-
-Clone the repository:
-
-git clone https://github.com/yourusername/pixeled.git
-cd pixeled
-
-
-Install dependencies:
-
-npm install
-
-
-Start the development server:
-
-npm run dev
-
-
-Make sure the project contains the following folder structure:
-
-public/
-   ffmpeg/
-      ffmpeg-core.mjs
-      ffmpeg-core.wasm
-      ffmpeg-core.worker.mjs
-src/
-   components/
-   ...
-
-
-These FFmpeg files are required for WebAssembly to work correctly.
-
-## How It Works
-
-Pixeled uses WebAssembly to run a full FFmpeg binary inside the browser:
-
-The user uploads a video
-
-FFmpeg loads core WASM files
-
-The video is written into FFmpeg's virtual file system
-
-A conversion or frame-extraction command is executed
-
-The output file is read from memory and displayed as a preview
-
-The user downloads the processed file
-
-All operations happen locally without any server involvement.
-
-### Sample Commands Used
-Convert MP4 → WebM
-await ffmpeg.exec(["-i", "input.mp4", "output.webm"]);
-
-Extract a Thumbnail
-await ffmpeg.exec([
-  "-i", "input.mp4",
-  "-frames:v", "1",
-  "-vf", "scale=320:-1",
-  "thumb.jpg"
-]);
-
-
-## Why Pixeled?
-
-No backend costs
-
-No upload delays
-
-Privacy-safe
-
-Fast and efficient
-
-Great for developers, editors, and creators who need quick transformations
-
-## Security & Privacy
-
-Pixeled never uploads or stores your files.
-Everything happens in your browser using WebAssembly.
-Refresh the tab → everything is wiped automatically.
-
-## Contributing
-
-Contributions are welcome!
-To contribute:
-
-Fork the repo
-
-Make your changes
-
-Submit a pull request
-
-## License
-
-This project is licensed under the MIT License.
-
-## Support
-
-If you like this project, consider giving it a ★ on GitHub — it motivates future updates!
-
-## Problem Statement
-
-https://roadmap.sh/projects/image-processing-service
-https://roadmap.sh/projects/image-processing-servicehttps://roadmap.sh/projects/image-processing-service?fl=0
+Run `npm run build`, `npm run lint`, and `npm test` in each package.
