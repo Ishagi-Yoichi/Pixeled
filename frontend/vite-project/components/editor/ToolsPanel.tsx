@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from "../ui/select";
 import React from "react";
+import { MAX_IMAGE_EDGE } from "../../src/lib/imageLimits";
 
 interface ToolsPanelProps {
   image: ImageState;
@@ -314,8 +315,12 @@ const DimInput = ({
     <span className="text-[10px] text-muted-foreground">{label}</span>
     <input
       type="number"
+      min={1}
+      max={MAX_IMAGE_EDGE}
       value={value}
-      onChange={(e) => onChange(Math.max(1, Number(e.target.value)))}
+      onChange={(e) =>
+        onChange(Math.min(MAX_IMAGE_EDGE, Math.max(1, Math.round(Number(e.target.value)))))
+      }
       className="w-full bg-muted/40 text-foreground text-xs rounded px-2 py-1 border border-border focus:ring-1 focus:ring-primary outline-none font-mono"
     />
   </div>

@@ -1,39 +1,84 @@
-import amqp from "amqplib";
-import dotenv from "dotenv";
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import prisma from "../lib/prisma.js";
 import { processImageJob } from "../services/imageProcessor.js";
+import { consumeQueue, IMAGE_QUEUE, publishToQueue, sendToQueue } from "../utils/rabbitmq.js";
 
-dotenv.config();
+const DEAD_LETTER_QUEUE = "image_tasks.dead";
+const DISPATCH_INTERVAL_MS = 5_000;
+const REDISPATCH_AFTER_MS = 60_000;
+const DISPATCH_BATCH_SIZE = 25;
 
-const queueName = "image_tasks";
+async function recoverImageJobs() {
+  for (;;) {
+    try {
+      const jobs = await prisma.image.findMany({
+        where: {
+          status: { in: ["PENDING", "PROCESSING"] },
+          nextDispatchAt: { lte: new Date() },
+        },
+        orderBy: { nextDispatchAt: "asc" },
+        take: DISPATCH_BATCH_SIZE,
+        select: { id: true, status: true, nextDispatchAt: true, processingToken: true },
+      });
 
-async function startWorker() {
-  try {
-    const connection = await amqp.connect(process.env.RABBITMQ_CONNECTION);
-    const channel = await connection.createChannel();
-    await channel.assertQueue(queueName, { durable: true });
-    console.log("RabbitMQ image worker listening...");
-
-    channel.consume(
-      queueName,
-      async (msg) => {
-        if (!msg) return;
-
-        const data = JSON.parse(msg.content.toString());
-        console.log("Processing image job:", data.imageId || data.key);
-
-        try {
-          await processImageJob(data);
-          channel.ack(msg);
-        } catch (err) {
-          console.error("Worker error:", err.message);
-          channel.nack(msg, false, false);
+      for (const job of jobs) {
+        // Preserve a pending ticket so messages still waiting in the broker remain valid.
+        const dispatchToken = job.status === "PENDING" && job.processingToken
+          ? job.processingToken
+          : randomUUID();
+        const reservation = await prisma.image.updateMany({
+          where: job,
+          data: {
+            status: "PENDING",
+            processingToken: dispatchToken,
+            nextDispatchAt: new Date(Date.now() + REDISPATCH_AFTER_MS),
+          },
+        });
+        if (!reservation.count) continue;
+        const queued = await sendToQueue({ imageId: job.id, type: "image-edit", dispatchToken });
+        if (!queued) {
+          await prisma.image.updateMany({
+            where: { id: job.id, status: "PENDING", processingToken: dispatchToken },
+            data: { nextDispatchAt: new Date(Date.now() + DISPATCH_INTERVAL_MS) },
+          });
+          break;
         }
-      },
-      { noAck: false },
-    );
-  } catch (error) {
-    console.error("Worker setup error:", error);
+      }
+    } catch (error) {
+      console.error("Image recovery sweep failed:", error.code || error.name);
+    }
+    await sleep(DISPATCH_INTERVAL_MS);
   }
 }
 
-startWorker();
+async function deadLetterImage(data) {
+  const published = await publishToQueue(DEAD_LETTER_QUEUE, data);
+  if (!published) throw new Error("Could not confirm image dead letter");
+}
+
+async function handleImageDelivery(message) {
+  let data;
+  try {
+    data = JSON.parse(message.content.toString());
+  } catch {
+    await deadLetterImage({ reason: "INVALID_JSON" });
+    return;
+  }
+
+  if (typeof data?.imageId !== "string" || !data.imageId || data.imageId.length > 100
+      || (data.dispatchToken !== undefined && typeof data.dispatchToken !== "string")) {
+    await deadLetterImage({ reason: "INVALID_PAYLOAD" });
+    return;
+  }
+
+  const { imageId, status } = await processImageJob(data);
+  if (status === "FAILED" || status === "MISSING") {
+    await deadLetterImage({ imageId, reason: status });
+  }
+}
+
+await Promise.all([
+  consumeQueue(IMAGE_QUEUE, handleImageDelivery),
+  recoverImageJobs(),
+]);

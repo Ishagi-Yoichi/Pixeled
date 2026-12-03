@@ -1,5 +1,6 @@
 import { motion } from "framer-motion";
 import React from "react";
+import { Link } from "react-router-dom";
 
 const FinalCTA = () => {
   return (
@@ -11,7 +12,7 @@ const FinalCTA = () => {
         viewport={{ once: true }}
         className="text-4xl md:text-5xl font-extrabold text-foreground tracking-tight"
       >
-        Start building with clarity.
+        Have a clip to edit?
       </motion.h2>
       <motion.div
         initial={{ opacity: 0, y: 16 }}
@@ -20,12 +21,12 @@ const FinalCTA = () => {
         viewport={{ once: true }}
         className="mt-10"
       >
-        <a
-          href="#get-started"
+        <Link
+          to="/editor/video"
           className="inline-flex items-center rounded-full px-10 py-4 text-base font-semibold text-primary-foreground bg-gradient-to-b from-gold-soft to-gold transition-transform duration-200 hover:scale-105 hover:brightness-110 glow-gold"
         >
-          Get Started Free
-        </a>
+          Open Video Tools
+        </Link>
       </motion.div>
     </section>
   );

@@ -26,7 +26,7 @@ const HeroSection = () => {
         className="font-ebr  text-5xl sm:text-6xl md:text-7xl font-extrabold text-foreground leading-[1.05] tracking-[-0.02em] max-w-[920px] text-shadow-hero"
         // style={{ fontWeight: 100 }}
       >
-        Clarity for Every Beautiful Idea You Have.
+        Turn each episode into a week of clips.
       </motion.h1>
 
       <motion.p
@@ -37,9 +37,7 @@ const HeroSection = () => {
         className="mt-6 text-lg md:text-xl max-w-[620px] leading-relaxed"
         style={{ color: "hsl(var(--text-secondary))" }}
       >
-        Edit your Images and Videos at lightning speed, full privacy, make
-        reality of your thoughts, and turn ideas into execution with clarity and
-        confidence.
+        Pick highlights from a podcast or interview. Export captioned clips, covers, and post copy together.
       </motion.p>
 
       <motion.div
@@ -50,18 +48,18 @@ const HeroSection = () => {
         className="mt-10 flex flex-wrap items-center justify-center gap-4"
       >
         <Link
-          to="/editor"
+          to="/editor/episodes"
           className="inline-flex items-center rounded-full px-10 py-4 text-base font-semibold text-primary-foreground bg-gradient-to-b from-gold-soft to-gold transition-transform duration-200 hover:scale-105 hover:brightness-110 glow-gold"
         >
-          Get Started
+          Open Episode Studio
         </Link>
-        <a
-          href="#how-it-works"
+        <Link
+          to="/editor/video"
           className="inline-flex items-center px-4 py-4 text-base font-medium transition-colors duration-200 hover:text-foreground"
           style={{ color: "hsl(var(--text-secondary))" }}
         >
-          <span className="border-b border-gold/40">See How It Works</span>
-        </a>
+          <span className="border-b border-gold/40">Free Video Tools</span>
+        </Link>
       </motion.div>
 
       <motion.p
@@ -72,7 +70,7 @@ const HeroSection = () => {
         className="mt-5 text-xs"
         style={{ color: "hsl(var(--text-muted))" }}
       >
-        No credit card required · Free forever plan available
+        Free video tools · No account required
       </motion.p>
     </section>
   );

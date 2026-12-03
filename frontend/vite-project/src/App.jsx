@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Toaster as Sonner } from "../components/ui/sonner";
@@ -6,14 +7,17 @@ import { TooltipProvider } from "../components/ui/tooltip";
 import Index from "./pages/Index.tsx";
 import EditorPage from "./pages/Editor.tsx";
 import PricingPage from "./pages/Pricing.tsx";
-import ImageEditor from "./pages/ImageEditor.tsx";
 import Signup from "./pages/Signup.tsx";
 import Signin from "./pages/Signin.tsx";
-import { VideoEditor } from "./pages/VideoEditor.tsx";
 import NotFound from "./pages/NotFound.tsx";
 import ProtectedRoute from "../components/ProtectedRoute.tsx";
 
 const queryClient = new QueryClient();
+const ImageEditor = lazy(() => import("./pages/ImageEditor.tsx"));
+const EpisodeStudio = lazy(() => import("./pages/EpisodeStudio.tsx"));
+const VideoEditor = lazy(async () => ({
+  default: (await import("./pages/VideoEditor.tsx")).VideoEditor,
+}));
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
@@ -29,7 +33,9 @@ const App = () => (
             path="/editor/image"
             element={
               <ProtectedRoute>
-                <ImageEditor />
+                <Suspense fallback={<p role="status">Loading image editor…</p>}>
+                  <ImageEditor />
+                </Suspense>
               </ProtectedRoute>
             }
           />
@@ -41,15 +47,25 @@ const App = () => (
               </ProtectedRoute>
             }
           />
+          <Route path="/pricing" element={<PricingPage />} />
           <Route
-            path="/pricing"
+            path="/editor/episodes"
             element={
               <ProtectedRoute>
-                <PricingPage />
+                <Suspense fallback={<p role="status">Loading Episode Studio…</p>}>
+                  <EpisodeStudio />
+                </Suspense>
               </ProtectedRoute>
             }
           />
-          <Route path="/editor/video" element={<VideoEditor />} />
+          <Route
+            path="/editor/video"
+            element={
+              <Suspense fallback={<p role="status">Loading video tools…</p>}>
+                <VideoEditor />
+              </Suspense>
+            }
+          />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </BrowserRouter>

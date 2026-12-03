@@ -4,8 +4,6 @@ import React from "react";
 import { SignedIn, SignedOut, SignOutButton } from "@clerk/clerk-react";
 import { Link } from "react-router-dom";
 
-const navLinks = ["Features", "How It Works", "Pricing", "Testimonials"];
-
 const Navbar = () => {
   return (
     <motion.nav
@@ -20,21 +18,18 @@ const Navbar = () => {
     >
       <div className="container mx-auto h-full flex items-center justify-between px-8">
         {/* Logo */}
-        <span className="text-xl font-bold tracking-tight text-white">
+        <Link to="/" className="text-xl font-bold tracking-tight text-white">
           Pixeled
-        </span>
+        </Link>
 
         {/* Nav Links */}
-        <div className="hidden md:flex items-center gap-8">
-          {navLinks.map((link) => (
-            <a
-              key={link}
-              href={`${link.toLowerCase().replace(/\s/g, "-")}`}
-              className="text-sm text-zinc-400 hover:text-white transition-colors duration-200"
-            >
-              {link}
-            </a>
-          ))}
+        <div className="flex items-center gap-4 md:gap-8">
+          <a href="#features" className="hidden text-sm text-zinc-400 hover:text-white md:block">
+            Features
+          </a>
+          <Link to="/pricing" className="text-sm text-zinc-400 hover:text-white">
+            Pricing
+          </Link>
         </div>
 
         {/* Auth Buttons */}
