@@ -1,15 +1,23 @@
-import path from "path";
+import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import s3 from "../storage.js";
 import prisma from "../lib/prisma.js";
 
 const BUCKET = process.env.FILEBASE_BUCKET || "pixeled";
-const SIGNED_URL_EXPIRES_SECONDS = 60 * 60 * 24;
+const SIGNED_URL_EXPIRES_SECONDS = 5 * 60;
+const MAX_EDGE = 8192;
+const MAX_PIXELS = 40_000_000;
+const MAX_INPUT_BYTES = 50 * 1024 * 1024;
+const SUPPORTED_INPUTS = new Set(["jpeg", "png", "webp"]);
+const MAX_PROCESSING_ATTEMPTS = 3;
+const IMAGE_JOB_LEASE_MS = 2 * 60_000;
 
 export function normalizeImageEdits(input = {}) {
   const numberOrNull = (value) => {
     const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    return Number.isFinite(parsed) && parsed > 0
+      ? Math.max(1, Math.round(parsed))
+      : null;
   };
 
   const intWithDefault = (value, fallback) => {
@@ -57,128 +65,173 @@ export async function uploadOriginalImage({ file, buffer, key }) {
       Key: key,
       Body: buffer,
       ContentType: file.mimetype,
-      Metadata: {
-        "original-filename": file.originalname || "image",
-      },
     })
     .promise();
-
-  return {
-    key,
-    url: result.Location || createSignedImageUrl(key),
-  };
+  return { key, url: result.Location || createSignedImageUrl(key) };
 }
 
-export async function processImageJob({ imageId }) {
-  const image = await prisma.image.findUnique({
-    where: { id: imageId },
-    include: { versions: true },
+export async function processImageJob({ imageId, dispatchToken }) {
+  const now = new Date();
+  const pending = {
+    id: imageId,
+    status: "PENDING",
+    processingToken: dispatchToken ?? null,
+    ...(!dispatchToken && {
+      OR: [{ processingAttempts: 0 }, { nextDispatchAt: { lte: now } }],
+    }),
+  };
+  const processingToken = randomUUID();
+  const claim = await prisma.image.updateMany({
+    where: { ...pending, processingAttempts: { lt: MAX_PROCESSING_ATTEMPTS } },
+    data: {
+      status: "PROCESSING",
+      processingToken,
+      nextDispatchAt: new Date(now.getTime() + IMAGE_JOB_LEASE_MS),
+      processingAttempts: { increment: 1 },
+    },
   });
 
-  if (!image) {
-    throw new Error(`Image ${imageId} was not found`);
+  if (!claim.count) {
+    await prisma.image.updateMany({
+      where: { ...pending, processingAttempts: { gte: MAX_PROCESSING_ATTEMPTS } },
+      data: { status: "FAILED", processingToken: null },
+    });
+    const settled = await prisma.image.findUnique({
+      where: { id: imageId },
+      select: { status: true },
+    });
+    return { imageId, status: settled?.status ?? "MISSING" };
   }
 
-  await prisma.image.update({
-    where: { id: imageId },
-    data: { status: "PROCESSING" },
-  });
+  const owner = { id: imageId, status: "PROCESSING", processingToken };
+  const image = await prisma.image.findUnique({ where: { id: imageId } });
+  if (!image) return { imageId, status: "MISSING" };
+
+  let heartbeat;
+  const renew = async () => {
+    const result = await prisma.image.updateMany({
+      where: { ...owner, nextDispatchAt: { gt: new Date() } },
+      data: { nextDispatchAt: new Date(Date.now() + IMAGE_JOB_LEASE_MS) },
+    });
+    return result.count === 1;
+  };
+  const keepLeaseAlive = () => {
+    heartbeat = setTimeout(async () => {
+      try {
+        if (await renew() && heartbeat) keepLeaseAlive();
+      } catch (error) {
+        console.error("Image lease renewal failed:", imageId, error.code || error.name);
+        if (heartbeat) keepLeaseAlive();
+      }
+    }, IMAGE_JOB_LEASE_MS / 4);
+    heartbeat.unref();
+  };
+  keepLeaseAlive();
 
   try {
+    if (image.size > MAX_INPUT_BYTES) throw new Error("Image input is too large");
     const original = await s3
       .getObject({
         Bucket: BUCKET,
         Key: image.key,
+        Range: `bytes=0-${MAX_INPUT_BYTES}`,
       })
       .promise();
-
+    if (original.Body.length > MAX_INPUT_BYTES) throw new Error("Image input is too large");
     const editedBuffer = await applySharpEdits(original.Body, image);
-    const extension = image.exportFormat === "jpeg" ? "jpg" : image.exportFormat;
-    const parsed = path.parse(image.key);
-    const editedKey = `${parsed.name}-edited-${Date.now()}.${extension}`;
+    const format = normalizeFormat(image.exportFormat);
+    const extension = format === "jpeg" ? "jpg" : format;
+    const editedKey = `edited/${imageId}.${extension}`;
+    if (!(await renew())) return { imageId, status: "SUPERSEDED" };
 
     await s3
       .upload({
         Bucket: BUCKET,
         Key: editedKey,
         Body: editedBuffer,
-        ContentType: contentTypeForFormat(image.exportFormat),
-        Metadata: {
-          "source-key": image.key,
-          "image-id": image.id,
-        },
+        ContentType: contentTypeForFormat(format),
       })
       .promise();
 
-    const signedUrl = createSignedImageUrl(editedKey);
+    const completed = await prisma.$transaction(async (transaction) => {
+      const result = await transaction.image.updateMany({
+        where: { ...owner, nextDispatchAt: { gt: new Date() } },
+        data: { status: "COMPLETED", processingToken: null },
+      });
+      if (!result.count) return false;
+      await transaction.imageVersion.upsert({
+        where: { key: editedKey },
+        update: {},
+        create: { imageId, type: "edited", key: editedKey, url: editedKey },
+      });
+      return true;
+    });
 
-    await prisma.image.update({
-      where: { id: imageId },
+    return completed
+      ? { imageId, key: editedKey, status: "COMPLETED" }
+      : { imageId, status: "SUPERSEDED" };
+  } catch (error) {
+    const retryable = error.retryable === true || error.$retryable
+      || error.name === "PrismaClientInitializationError"
+      || /^P(?:100[0128]|1017|2024|2034)$/.test(error.code ?? "");
+    const retry = Boolean(retryable) && image.processingAttempts < MAX_PROCESSING_ATTEMPTS;
+    const status = retry ? "PENDING" : "FAILED";
+    const delay = 5_000 * 2 ** (image.processingAttempts - 1);
+    const result = await prisma.image.updateMany({
+      where: { ...owner, nextDispatchAt: { gt: new Date() } },
       data: {
-        status: "COMPLETED",
-        versions: {
-          create: {
-            type: "edited",
-            key: editedKey,
-            url: signedUrl,
-          },
-        },
+        status,
+        processingToken: null,
+        nextDispatchAt: new Date(Date.now() + delay),
       },
     });
-
-    return {
-      imageId,
-      key: editedKey,
-      downloadUrl: signedUrl,
-      status: "COMPLETED",
-    };
-  } catch (error) {
-    await prisma.image.update({
-      where: { id: imageId },
-      data: { status: "FAILED" },
-    });
-    throw error;
+    console.error("Image processing attempt failed:", imageId, error.code || error.name, status);
+    return { imageId, status: result.count ? status : "SUPERSEDED" };
+  } finally {
+    clearTimeout(heartbeat);
+    heartbeat = undefined;
   }
 }
 
-async function applySharpEdits(inputBuffer, image) {
-  let pipeline = sharp(inputBuffer, { failOn: "none" }).rotate();
-
-  if (image.flipHorizontal) pipeline = pipeline.flop();
-  if (image.flipVertical) pipeline = pipeline.flip();
-
-  if (image.rotation) {
-    pipeline = pipeline.rotate(image.rotation);
+export async function applySharpEdits(inputBuffer, image) {
+  const pipeline = sharp(inputBuffer, {
+    failOn: "error",
+    limitInputPixels: MAX_PIXELS,
+  }).autoOrient();
+  const metadata = await pipeline.metadata();
+  const source = metadata.autoOrient ?? metadata;
+  if (!SUPPORTED_INPUTS.has(metadata.format) || (metadata.pages ?? 1) > 1
+      || !fitsLimits(source.width, source.height)) {
+    throw new Error("Image input is outside supported formats or dimensions");
   }
 
-  if (image.width || image.height) {
-    pipeline = pipeline.resize({
-      width: image.width || null,
-      height: image.height || null,
-      fit: "fill",
-      withoutEnlargement: false,
-    });
+  const width = image.width
+    ?? (image.height ? Math.max(1, Math.round(source.width * image.height / source.height)) : source.width);
+  const height = image.height
+    ?? (image.width ? Math.max(1, Math.round(source.height * image.width / source.width)) : source.height);
+  const radians = image.rotation * Math.PI / 180;
+  const sin = Math.abs(Math.sin(radians));
+  const cos = Math.abs(Math.cos(radians));
+  const rotatedWidth = Math.ceil(width * cos + height * sin - 1e-8);
+  const rotatedHeight = Math.ceil(width * sin + height * cos - 1e-8);
+  if (!fitsLimits(width, height) || !fitsLimits(rotatedWidth, rotatedHeight)) {
+    throw new Error("Image output is outside supported dimensions");
   }
 
-  if (image.grayscale) {
-    pipeline = pipeline.grayscale();
-  }
-
-  if (image.brightness !== 100) {
-    pipeline = pipeline.modulate({ brightness: image.brightness / 100 });
-  }
-
-  if (image.contrast !== 100) {
+  // Call resize first so Sharp applies resizing in the oriented source axes.
+  if (image.width || image.height) pipeline.resize(width, height, { fit: "fill" });
+  if (image.flipHorizontal) pipeline.flop();
+  if (image.flipVertical) pipeline.flip();
+  if (image.rotation) pipeline.rotate(image.rotation, { background: "#00000000" });
+  if (image.grayscale) pipeline.grayscale();
+  if (image.brightness !== 100 || image.contrast !== 100) {
+    const brightness = image.brightness / 100;
     const contrast = image.contrast / 100;
-    pipeline = pipeline.linear(contrast, -(128 * contrast) + 128);
+    pipeline.linear(brightness * contrast, 127.5 * (1 - contrast));
   }
-
-  if (image.blur > 0) {
-    pipeline = pipeline.blur(Math.max(0.3, image.blur / 10));
-  }
-
+  if (image.blur > 0) pipeline.blur(Math.max(0.3, image.blur / 10));
   if (image.sharpness > 0) {
-    pipeline = pipeline.sharpen({
+    pipeline.sharpen({
       sigma: 1,
       m1: 0,
       m2: image.sharpness / 25,
@@ -188,14 +241,17 @@ async function applySharpEdits(inputBuffer, image) {
     });
   }
 
-  const options =
-    image.exportFormat === "jpeg" || image.exportFormat === "jpg"
-      ? { quality: image.exportQuality, mozjpeg: true }
-      : image.exportFormat === "webp"
-        ? { quality: image.exportQuality }
-        : {};
+  const format = normalizeFormat(image.exportFormat);
+  if (format === "jpeg") return pipeline.jpeg({ quality: image.exportQuality, mozjpeg: true }).toBuffer();
+  if (format === "webp") return pipeline.webp({ quality: image.exportQuality }).toBuffer();
+  return pipeline.png().toBuffer();
+}
 
-  return pipeline.toFormat(image.exportFormat, options).toBuffer();
+function fitsLimits(width, height) {
+  return Number.isInteger(width) && Number.isInteger(height)
+    && width > 0 && height > 0
+    && width <= MAX_EDGE && height <= MAX_EDGE
+    && width * height <= MAX_PIXELS;
 }
 
 function normalizeFormat(format) {
