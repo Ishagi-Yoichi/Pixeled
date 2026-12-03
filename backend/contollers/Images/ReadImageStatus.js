@@ -1,7 +1,5 @@
 import prisma from "../../lib/prisma.js";
-import s3 from "../../storage.js";
-
-const DOWNLOAD_TTL_SECONDS = 300;
+import { createSignedImageUrl } from "../../services/imageProcessor.js";
 
 export async function ReadImageStatus(req, res) {
   const image = await prisma.image.findUnique({
@@ -23,13 +21,7 @@ export async function ReadImageStatus(req, res) {
   if (!image) return res.status(404).json({ error: "Image not found." });
 
   const edited = image.status === "COMPLETED" ? image.versions[0] : null;
-  const downloadUrl = edited
-    ? await s3.getSignedUrlPromise("getObject", {
-        Bucket: process.env.FILEBASE_BUCKET || "pixeled",
-        Key: edited.key,
-        Expires: DOWNLOAD_TTL_SECONDS,
-      })
-    : null;
+  const downloadUrl = edited ? await createSignedImageUrl(edited.key) : null;
 
   return res.json({
     imageId: image.id,

@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import s3 from "../storage.js";
 import prisma from "../lib/prisma.js";
 
@@ -47,10 +50,8 @@ export function normalizeImageEdits(input = {}) {
 }
 
 export function createSignedImageUrl(key) {
-  return s3.getSignedUrl("getObject", {
-    Bucket: BUCKET,
-    Key: key,
-    Expires: SIGNED_URL_EXPIRES_SECONDS,
+  return getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: key }), {
+    expiresIn: SIGNED_URL_EXPIRES_SECONDS,
   });
 }
 
@@ -59,15 +60,16 @@ export function contentTypeForFormat(format) {
 }
 
 export async function uploadOriginalImage({ file, buffer, key }) {
-  const result = await s3
-    .upload({
+  await new Upload({
+    client: s3,
+    params: {
       Bucket: BUCKET,
       Key: key,
       Body: buffer,
       ContentType: file.mimetype,
-    })
-    .promise();
-  return { key, url: result.Location || createSignedImageUrl(key) };
+    },
+    queueSize: 1,
+  }).done();
 }
 
 export async function processImageJob({ imageId, dispatchToken }) {
@@ -130,28 +132,33 @@ export async function processImageJob({ imageId, dispatchToken }) {
 
   try {
     if (image.size > MAX_INPUT_BYTES) throw new Error("Image input is too large");
-    const original = await s3
-      .getObject({
+    const original = await s3.send(
+      new GetObjectCommand({
         Bucket: BUCKET,
         Key: image.key,
         Range: `bytes=0-${MAX_INPUT_BYTES}`,
-      })
-      .promise();
-    if (original.Body.length > MAX_INPUT_BYTES) throw new Error("Image input is too large");
-    const editedBuffer = await applySharpEdits(original.Body, image);
+      }),
+    );
+    if (!original.Body || original.ContentLength > MAX_INPUT_BYTES) {
+      original.Body?.destroy();
+      throw new Error("Image input is too large or missing");
+    }
+    const input = Buffer.from(await original.Body.transformToByteArray());
+    if (input.length > MAX_INPUT_BYTES) throw new Error("Image input is too large");
+    const editedBuffer = await applySharpEdits(input, image);
     const format = normalizeFormat(image.exportFormat);
     const extension = format === "jpeg" ? "jpg" : format;
     const editedKey = `edited/${imageId}.${extension}`;
     if (!(await renew())) return { imageId, status: "SUPERSEDED" };
 
-    await s3
-      .upload({
+    await s3.send(
+      new PutObjectCommand({
         Bucket: BUCKET,
         Key: editedKey,
         Body: editedBuffer,
         ContentType: contentTypeForFormat(format),
-      })
-      .promise();
+      }),
+    );
 
     const completed = await prisma.$transaction(async (transaction) => {
       const result = await transaction.image.updateMany({

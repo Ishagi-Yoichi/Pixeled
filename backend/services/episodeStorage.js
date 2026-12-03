@@ -5,10 +5,11 @@ import { pipeline } from "node:stream/promises";
 import {
   AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMultipartUploadCommand,
   DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command,
-  ListPartsCommand, S3Client, UploadPartCommand,
+  ListPartsCommand, UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { createObjectStorageClient } from "../storage.js";
 import { EpisodeError, MULTIPART_SIZE } from "./episodeSpec.js";
 
 const UPLOAD_URL_SECONDS = 15 * 60;
@@ -20,16 +21,11 @@ function bucket() {
 
 let s3;
 function client() {
-  s3 ??= new S3Client({
+  s3 ??= createObjectStorageClient({
     endpoint: process.env.EPISODE_S3_ENDPOINT || "https://s3.filebase.com",
     region: process.env.EPISODE_S3_REGION || "us-east-1",
-    forcePathStyle: true,
-    credentials: process.env.FILEBASE_ACCESS_KEY && process.env.FILEBASE_SECRET_KEY ? {
-      accessKeyId: process.env.FILEBASE_ACCESS_KEY,
-      secretAccessKey: process.env.FILEBASE_SECRET_KEY,
-    } : undefined,
-    requestChecksumCalculation: "WHEN_REQUIRED",
-    responseChecksumValidation: "WHEN_REQUIRED",
+    accessKeyId: process.env.EPISODE_S3_ACCESS_KEY,
+    secretAccessKey: process.env.EPISODE_S3_SECRET_KEY,
   });
   return s3;
 }
