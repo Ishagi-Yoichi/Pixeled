@@ -1,4 +1,7 @@
-import { useState, useRef, useCallback, RefObject } from "react";
+import { useState, useRef, useCallback, useEffect, type RefObject } from "react";
+import { useAuth } from "@clerk/clerk-react";
+import { apiRequest } from "../lib/api";
+import { validateImageDimensions } from "../lib/imageLimits";
 import ImageUpload from "../../components/editor/ImageUpload";
 import ImageCanvas from "../../components/editor/ImageCanvas";
 import ToolsPanel from "../../components/editor/ToolsPanel";
@@ -45,20 +48,49 @@ const initialState: ImageState = {
   flipVertical: false,
 };
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:3000";
 const POLL_INTERVAL_MS = 1500;
 const MAX_POLL_ATTEMPTS = 80;
 
 const ImageEditor = () => {
+  const { getToken } = useAuth();
   const [image, setImage] = useState<ImageState>(initialState);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const exportController = useRef<AbortController | null>(null);
+  const loadSequence = useRef(0);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  useEffect(() => () => {
+    loadSequence.current++;
+    exportController.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    const sourceUrl = image.src;
+    return () => {
+      if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+    };
+  }, [image.src]);
+
   const handleFileLoad = useCallback((file: File) => {
+    setLoadError(null);
+    const sequence = ++loadSequence.current;
     const url = URL.createObjectURL(file);
     const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      if (sequence === loadSequence.current) setLoadError("This image could not be opened.");
+    };
     img.onload = () => {
+      const error = validateImageDimensions(img.naturalWidth, img.naturalHeight);
+      if (error || sequence !== loadSequence.current) {
+        URL.revokeObjectURL(url);
+        if (sequence === loadSequence.current) setLoadError(error);
+        return;
+      }
+
       setImage({
         ...initialState,
         file,
@@ -95,16 +127,13 @@ const ImageEditor = () => {
     }));
   }, []);
 
-  const waitForDownloadUrl = useCallback(async (imageId: string) => {
+  const waitForDownloadUrl = useCallback(async (imageId: string, signal: AbortSignal) => {
     for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      signal.throwIfAborted();
 
-      const response = await fetch(`${API_BASE_URL}/image/status/${imageId}`);
+      const response = await apiRequest(`/image/status/${encodeURIComponent(imageId)}`, getToken, { signal });
       const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || "Could not read image status");
-      }
 
       setExportStatus(`Status: ${String(data.status).toLowerCase()}`);
 
@@ -118,15 +147,23 @@ const ImageEditor = () => {
     }
 
     throw new Error(
-      "Processing is still pending. Try again after RabbitMQ and the worker are running.",
+      "This export is taking longer than expected.",
     );
-  }, []);
+  }, [getToken]);
 
   const handleExport = useCallback(async () => {
-    if (!image.file || isExporting) return;
+    if (!image.file || exportController.current) return;
+    const dimensionError = validateImageDimensions(image.width, image.height);
+    if (dimensionError) {
+      setExportStatus(dimensionError);
+      return;
+    }
 
+    const controller = new AbortController();
+    exportController.current = controller;
     setIsExporting(true);
-    setExportStatus("Uploading edit job...");
+    setDownloadUrl(null);
+    setExportStatus("Uploading original for cloud export…");
 
     try {
       const formData = new FormData();
@@ -144,35 +181,26 @@ const ImageEditor = () => {
       formData.append("flipHorizontal", String(image.flipHorizontal));
       formData.append("flipVertical", String(image.flipVertical));
 
-      const response = await fetch(`${API_BASE_URL}/upload`, {
+      const response = await apiRequest("/upload", getToken, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
       const upload = await response.json();
 
-      if (!response.ok) {
-        throw new Error(upload.details || upload.error || "Upload failed");
-      }
-
-      if (!upload.queued) {
-        throw new Error(upload.message);
-      }
-
-      setExportStatus("Processing with Sharp...");
-      const result = await waitForDownloadUrl(upload.imageId);
-
-      const a = document.createElement("a");
-      a.href = result.downloadUrl;
-      a.download = `pixeled-export.${image.exportFormat === "jpeg" ? "jpg" : image.exportFormat}`;
-      a.rel = "noopener noreferrer";
-      a.click();
+      setExportStatus("Waiting for cloud export…");
+      const result = await waitForDownloadUrl(upload.imageId, controller.signal);
+      setDownloadUrl(result.downloadUrl);
       setExportStatus("Download ready");
     } catch (error) {
-      setExportStatus(error instanceof Error ? error.message : "Export failed");
+      if (!controller.signal.aborted) {
+        setExportStatus(error instanceof Error ? error.message : "Export failed");
+      }
     } finally {
-      setIsExporting(false);
+      exportController.current = null;
+      if (!controller.signal.aborted) setIsExporting(false);
     }
-  }, [image, isExporting, waitForDownloadUrl]);
+  }, [getToken, image, waitForDownloadUrl]);
 
   return (
     <div className="relative h-screen overflow-hidden bg-background">
@@ -185,8 +213,9 @@ const ImageEditor = () => {
         />
 
         {!image.src ? (
-          <div className="flex-1 flex items-center justify-center p-8">
+          <div className="flex-1 flex flex-col items-center justify-center gap-4 p-8">
             <ImageUpload onFileLoad={handleFileLoad} />
+            {loadError && <p role="alert" className="text-sm text-red-300">{loadError}</p>}
           </div>
         ) : (
           <div className="flex-1 flex min-h-0">
@@ -205,8 +234,13 @@ const ImageEditor = () => {
                 canvasRef={canvasRef as RefObject<HTMLCanvasElement>}
               />
               {exportStatus && (
-                <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded bg-black/80 px-4 py-2 text-xs text-white shadow-lg">
+                <div role="status" className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded bg-black/80 px-4 py-2 text-xs text-white shadow-lg">
                   {exportStatus}
+                  {downloadUrl && (
+                    <a className="ml-3 underline" href={downloadUrl} download>
+                      Download image
+                    </a>
+                  )}
                 </div>
               )}
             </div>

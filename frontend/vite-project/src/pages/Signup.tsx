@@ -5,6 +5,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { useNavigate } from "react-router-dom";
 import React from "react";
+import { apiRequest } from "../lib/api";
 import heroSky from "../../src/assets/GoldenSky.png";
 
 export default function SignUp() {
@@ -62,20 +63,7 @@ export default function SignUp() {
         navigate("/editor");
 
         void (async () => {
-          const token = await getToken();
-          if (!token) {
-            console.error("Session token was not ready for post-signup sync.");
-            return;
-          }
-
-          await fetch("https://pixeled.onrender.com/signup", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ email }),
-          });
+          await apiRequest("/signup", getToken, { method: "POST" });
         })().catch((err) => {
           console.error("Post-signup sync failed:", err);
         });

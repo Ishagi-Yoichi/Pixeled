@@ -5,6 +5,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { useNavigate, Link } from "react-router-dom";
 import React from "react";
+import { apiRequest } from "../lib/api";
 import heroSky from "../../src/assets/GoldenSky.png";
 
 export default function SignIn() {
@@ -88,10 +89,7 @@ export default function SignIn() {
         return;
       }
 
-      await fetch("https://pixeled.onrender.com/signin", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      await apiRequest("/signin", async () => token, { method: "POST" });
     })().catch((err) => {
       console.error("Post-signin sync failed:", err);
     });

@@ -1,22 +1,22 @@
 import { motion } from "framer-motion";
-import { Brain, Focus, CheckCircle, Files } from "lucide-react";
+import { Focus, CheckCircle, Files } from "lucide-react";
 import React from "react";
 
 const features = [
   {
     icon: Files,
-    title: "Enriched Features",
-    description: "Single platform for all of your Edits.",
+    title: "Local video tools",
+    description: "Trim clips, convert to WebM, extract frames, or save the audio track.",
   },
   {
     icon: Focus,
-    title: "No Quality compromise",
-    description: "Get the highest quality for your media.",
+    title: "Interactive image preview",
+    description: "Check rotation, resize, and visual adjustments before exporting.",
   },
   {
     icon: CheckCircle,
-    title: "Execution Planning",
-    description: "Turn ideas into actionable steps.",
+    title: "Cloud image export",
+    description: "Sign in and download the processed image as JPEG, PNG, or WebP.",
   },
 ];
 

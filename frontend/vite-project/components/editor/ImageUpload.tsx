@@ -1,14 +1,9 @@
 import { useState, useCallback } from "react";
 import { Upload, AlertCircle } from "lucide-react";
 import React from "react";
+import { MAX_IMAGE_BYTES } from "../../src/lib/imageLimits";
 
-const ACCEPTED_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/svg+xml",
-];
-const MAX_SIZE = 50 * 1024 * 1024;
+const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 interface ImageUploadProps {
   onFileLoad: (file: File) => void;
@@ -20,10 +15,10 @@ const ImageUpload = ({ onFileLoad }: ImageUploadProps) => {
 
   const validate = useCallback((file: File): string | null => {
     if (!ACCEPTED_TYPES.includes(file.type)) {
-      return "Only image files are supported (JPEG, PNG, WEBP, SVG).";
+      return "Choose a static JPEG, PNG, or WebP image.";
     }
-    if (file.size > MAX_SIZE) {
-      return "Please upload an image smaller than 50MB.";
+    if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
+      return "Choose a nonempty image up to 50 MiB.";
     }
     return null;
   }, []);
@@ -79,19 +74,23 @@ const ImageUpload = ({ onFileLoad }: ImageUploadProps) => {
         </div>
         <div className="text-center">
           <p className="text-sm font-medium text-foreground">
-            Drop your image here or click to upload
+            Drop your image here or choose a file
           </p>
           <p className="text-xs text-muted-foreground mt-1">
-            JPEG, PNG, WEBP, SVG · Max 50MB
+            Static JPEG, PNG, or WebP · Up to 50 MiB
           </p>
         </div>
         <input
           type="file"
-          accept="image/jpeg,image/png,image/webp,image/svg+xml"
+          accept={ACCEPTED_TYPES.join(",")}
           onChange={onInput}
           className="hidden"
         />
       </label>
+
+      <p className="mt-3 text-center text-xs text-muted-foreground">
+        Preview stays in your browser. Export uploads the original for cloud processing.
+      </p>
 
       {error && (
         <div
