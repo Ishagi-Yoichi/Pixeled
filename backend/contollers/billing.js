@@ -102,10 +102,15 @@ async function getOrCreateCustomer(client, ownerId) {
 
 billingRouter.get("/summary", handleBilling(async (req, res) => {
   const billing = await readEpisodeBilling(prisma, req.clerkUserId);
-  return res.json({ ...billing, configured: isConfigured(getBillingConfig()) });
+  const portalAvailable = isConfigured(getBillingConfig());
+  return res.json({ ...billing, configured: portalAvailable && process.env.EPISODE_ENABLED === "true",
+    portalAvailable });
 }));
 
 billingRouter.post("/checkout", handleBilling(async (req, res) => {
+  if (process.env.EPISODE_ENABLED !== "true") {
+    throw new EpisodeBillingError(503, "Purchases open when cloud video rendering is available.");
+  }
   const { kind } = req.body ?? {};
   if (kind !== "plan" && kind !== "topup") {
     throw new EpisodeBillingError(400, "Choose a Creator plan or credit pack.");

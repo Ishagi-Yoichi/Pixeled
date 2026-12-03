@@ -244,6 +244,7 @@ async function handleEpisodeDelivery(message) {
   });
   if (!render) return;
   const lease = startLease(renderId, token);
+  const processingStarted = Date.now();
   let directory;
   const scratchRoot = path.resolve(tmpdir());
   const scratchPrefix = "pixeled-episode-";
@@ -251,7 +252,14 @@ async function handleEpisodeDelivery(message) {
     directory = await mkdtemp(path.join(scratchRoot, scratchPrefix));
     const signal = AbortSignal.any([lease.signal, AbortSignal.timeout(RENDER_TIMEOUT_MS)]);
     const outputs = await runRender(render, token, directory, signal);
-    if (outputs) await finishRender(nextLease(renderId, token), "COMPLETED", { outputs, progress: 100 });
+    if (outputs) {
+      const completed = await finishRender(nextLease(renderId, token), "COMPLETED", { outputs, progress: 100 });
+      if (completed.count) {
+        console.info("Episode completed", { renderId, attempt: render.processingAttempts,
+          queueWaitMs: processingStarted - render.createdAt.getTime(),
+          processingMs: Date.now() - processingStarted, sourceBytes: render.project.size, outputs: outputs.length });
+      }
+    }
   } catch (error) {
     if (lease.signal.aborted) return;
     console.error("Episode render attempt failed:", renderId, error.code || error.name);
