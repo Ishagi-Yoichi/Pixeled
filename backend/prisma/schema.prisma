@@ -71,3 +71,65 @@ model ImageVersion {
   image     Image    @relation(fields: [imageId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
 }
+
+enum EpisodeStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELED
+}
+
+model EpisodeProject {
+  id          String          @id @default(uuid())
+  ownerId     String
+  title       String
+  sourceKey   String          @unique
+  contentType String
+  size        Int
+  uploadId    String?
+  sourceETag  String?
+  expiresAt   DateTime
+  createdAt   DateTime        @default(now())
+  renders     EpisodeRender[]
+
+  @@index([ownerId, createdAt])
+  @@index([expiresAt])
+}
+
+model ShowTemplate {
+  id        String   @id @default(uuid())
+  ownerId   String
+  name      String
+  showName  String
+  accent    String
+  createdAt DateTime @default(now())
+
+  @@unique([ownerId, name])
+}
+
+model EpisodeRender {
+  id                 String         @id @default(uuid())
+  projectId          String
+  project            EpisodeProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestId          String
+  status             EpisodeStatus  @default(PENDING)
+  clips              Json
+  formats            Json
+  template           Json
+  resolution         Int
+  maxSourceSeconds   Int
+  credits            Int
+  priority           Boolean        @default(false)
+  progress           Int            @default(0)
+  error              String?
+  outputs            Json?
+  processingToken    String?
+  processingAttempts Int            @default(0)
+  nextDispatchAt     DateTime       @default(now())
+  createdAt          DateTime       @default(now())
+
+  @@unique([projectId, requestId])
+  @@index([projectId, createdAt])
+  @@index([status, nextDispatchAt])
+}
