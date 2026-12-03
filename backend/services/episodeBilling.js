@@ -41,6 +41,7 @@ export async function readEpisodeBilling(tx, ownerId) {
     subscriptionStatus: account?.subscriptionStatus ?? null,
     paidThrough: account?.paidThrough ?? null,
     trialAvailable: !trial,
+    hasBillingCustomer: Boolean(account?.stripeCustomerId),
   };
 }
 

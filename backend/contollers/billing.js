@@ -101,10 +101,13 @@ async function getOrCreateCustomer(client, ownerId) {
 }
 
 billingRouter.get("/summary", handleBilling(async (req, res) => {
-  const billing = await readEpisodeBilling(prisma, req.clerkUserId);
-  const portalAvailable = isConfigured(getBillingConfig());
-  return res.json({ ...billing, configured: portalAvailable && process.env.EPISODE_ENABLED === "true",
-    portalAvailable });
+  const { hasBillingCustomer, ...billing } = await readEpisodeBilling(prisma, req.clerkUserId);
+  const configured = isConfigured(getBillingConfig());
+  return res.json({
+    ...billing,
+    configured: configured && process.env.EPISODE_ENABLED === "true",
+    portalAvailable: configured && hasBillingCustomer,
+  });
 }));
 
 billingRouter.post("/checkout", handleBilling(async (req, res) => {
