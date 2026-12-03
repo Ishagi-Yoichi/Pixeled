@@ -4,13 +4,20 @@ const defaultBase = import.meta.env.DEV
   : "https://pixeled.onrender.com";
 const apiBase = (configuredBase || defaultBase).replace(/\/+$/, "");
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function apiRequest(
   path: `/${string}`,
   getToken: () => Promise<string | null>,
   options: RequestInit = {},
 ) {
   const token = await getToken();
-  if (!token) throw new Error("Please sign in to continue.");
+  if (!token) throw new ApiError("Please sign in to continue.", 401);
 
   const headers = new Headers(options.headers);
   headers.set("Authorization", `Bearer ${token}`);
@@ -18,7 +25,7 @@ export async function apiRequest(
 
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.error || body?.message || `Request failed (HTTP ${response.status}).`);
+    throw new ApiError(body?.error || body?.message || `Request failed (HTTP ${response.status}).`, response.status);
   }
   return response;
 }

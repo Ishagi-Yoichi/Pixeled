@@ -26,7 +26,7 @@ const HeroSection = () => {
         className="font-ebr  text-5xl sm:text-6xl md:text-7xl font-extrabold text-foreground leading-[1.05] tracking-[-0.02em] max-w-[920px] text-shadow-hero"
         // style={{ fontWeight: 100 }}
       >
-        Make the edit. Get the export.
+        Turn each episode into a week of clips.
       </motion.h1>
 
       <motion.p
@@ -37,8 +37,7 @@ const HeroSection = () => {
         className="mt-6 text-lg md:text-xl max-w-[620px] leading-relaxed"
         style={{ color: "hsl(var(--text-secondary))" }}
       >
-        Trim clips, grab frames, and extract audio in your browser. Resize,
-        rotate, and adjust images with signed-in cloud exports.
+        Pick highlights from a podcast or interview. Export captioned clips, covers, and post copy together.
       </motion.p>
 
       <motion.div
@@ -49,17 +48,17 @@ const HeroSection = () => {
         className="mt-10 flex flex-wrap items-center justify-center gap-4"
       >
         <Link
-          to="/editor/video"
+          to="/editor/episodes"
           className="inline-flex items-center rounded-full px-10 py-4 text-base font-semibold text-primary-foreground bg-gradient-to-b from-gold-soft to-gold transition-transform duration-200 hover:scale-105 hover:brightness-110 glow-gold"
         >
-          Open Video Tools
+          Open Episode Studio
         </Link>
         <Link
-          to="/editor/image"
+          to="/editor/video"
           className="inline-flex items-center px-4 py-4 text-base font-medium transition-colors duration-200 hover:text-foreground"
           style={{ color: "hsl(var(--text-secondary))" }}
         >
-          <span className="border-b border-gold/40">Edit an Image</span>
+          <span className="border-b border-gold/40">Free Video Tools</span>
         </Link>
       </motion.div>
 

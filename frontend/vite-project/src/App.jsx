@@ -14,6 +14,7 @@ import ProtectedRoute from "../components/ProtectedRoute.tsx";
 
 const queryClient = new QueryClient();
 const ImageEditor = lazy(() => import("./pages/ImageEditor.tsx"));
+const EpisodeStudio = lazy(() => import("./pages/EpisodeStudio.tsx"));
 const VideoEditor = lazy(async () => ({
   default: (await import("./pages/VideoEditor.tsx")).VideoEditor,
 }));
@@ -47,6 +48,16 @@ const App = () => (
             }
           />
           <Route path="/pricing" element={<PricingPage />} />
+          <Route
+            path="/editor/episodes"
+            element={
+              <ProtectedRoute>
+                <Suspense fallback={<p role="status">Loading Episode Studio…</p>}>
+                  <EpisodeStudio />
+                </Suspense>
+              </ProtectedRoute>
+            }
+          />
           <Route
             path="/editor/video"
             element={

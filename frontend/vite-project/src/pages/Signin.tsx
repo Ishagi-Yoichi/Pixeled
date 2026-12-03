@@ -3,7 +3,8 @@
 import { useAuth, useSignIn } from "@clerk/clerk-react";
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { useNavigate, Link } from "react-router-dom";
+import { useLocation, useNavigate, Link } from "react-router-dom";
+import { afterAuthentication } from "../lib/authRedirect";
 import React from "react";
 import { apiRequest } from "../lib/api";
 import heroSky from "../../src/assets/GoldenSky.png";
@@ -12,6 +13,7 @@ export default function SignIn() {
   const { isLoaded, signIn, setActive } = useSignIn();
   const { getToken } = useAuth();
   const navigate = useNavigate();
+  const destination = afterAuthentication(useLocation().search);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -74,7 +76,7 @@ export default function SignIn() {
     if (!setActive) return;
     await setActive({ session: result.createdSessionId });
 
-    navigate("/editor");
+    navigate(destination, { replace: true });
 
     void (async () => {
       let token: string | null = null;
@@ -196,7 +198,7 @@ export default function SignIn() {
         <div className="mt-6 text-center text-sm text-zinc-400">
           Don&apos;t have an account?{" "}
           <Link
-            to="/auth/signup"
+            to={`/auth/signup?next=${encodeURIComponent(destination)}`}
             className="text-amber-300 hover:underline cursor-pointer"
           >
             Sign up

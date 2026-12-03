@@ -142,6 +142,7 @@ export default function VideoArena() {
           <Link to="/" className="text-sm text-amber-300">Pixeled</Link>
           <h1 className="mt-3 text-4xl font-semibold tracking-tight">Local video tools</h1>
           <p className="mt-2 text-zinc-300">Trim, convert, or extract from a video up to 100 MiB on this device.</p>
+          <Link to="/editor/episodes" className="mt-3 inline-block text-sm text-amber-300">Create an episode pack</Link>
         </div>
 
         {!inputFile ? (

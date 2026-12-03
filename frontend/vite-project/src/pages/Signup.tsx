@@ -3,7 +3,8 @@
 import { useSignUp, useAuth } from "@clerk/clerk-react";
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
+import { afterAuthentication } from "../lib/authRedirect";
 import React from "react";
 import { apiRequest } from "../lib/api";
 import heroSky from "../../src/assets/GoldenSky.png";
@@ -12,6 +13,7 @@ export default function SignUp() {
   const { isLoaded, signUp, setActive } = useSignUp();
   const { getToken } = useAuth();
   const navigate = useNavigate();
+  const destination = afterAuthentication(useLocation().search);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -60,7 +62,7 @@ export default function SignUp() {
       if (result.status === "complete") {
         await setActive({ session: result.createdSessionId });
 
-        navigate("/editor");
+        navigate(destination, { replace: true });
 
         void (async () => {
           await apiRequest("/signup", getToken, { method: "POST" });
