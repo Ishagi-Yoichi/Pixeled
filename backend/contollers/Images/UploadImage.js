@@ -1,86 +1,78 @@
-import fs from "fs";
-import path from "path";
-import { randomUUID } from "crypto";
+import { createReadStream } from "node:fs";
+import { unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { finished } from "node:stream/promises";
 import prisma from "../../lib/prisma.js";
 import { sendToQueue } from "../../utils/rabbitmq.js";
-import {
-  createSignedImageUrl,
-  normalizeImageEdits,
-  uploadOriginalImage,
-} from "../../services/imageProcessor.js";
+import { normalizeImageEdits, uploadOriginalImage } from "../../services/imageProcessor.js";
+import { ImageUploadError, validateImageUpload } from "./imageValidation.js";
 
 export async function Upload(req, res) {
   if (!req.file) {
-    return res.status(400).json({ error: "Image file is required" });
+    return res.status(400).json({ error: "Image file is required." });
   }
 
-  const edits = normalizeImageEdits(req.body);
-  const extension = path.extname(req.file.originalname || "") || ".png";
-  const uniqueKey = `original/${randomUUID()}${extension}`;
-
   try {
-    const fileContent = fs.readFileSync(req.file.path);
-    const original = await uploadOriginalImage({
-      file: req.file,
-      buffer: fileContent,
-      key: uniqueKey,
-    });
+    const { contentType, extension, width, height } = await validateImageUpload(
+      req.file,
+      req.body,
+    );
+    const edits = normalizeImageEdits(req.body);
+    const key = `original/${randomUUID()}.${extension}`;
+    const filename = (req.file.originalname || "")
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .slice(0, 255) || "image";
+
+    const source = createReadStream(req.file.path);
+    const closed = finished(source, { cleanup: true }).catch(() => {});
+    try {
+      await uploadOriginalImage({ file: { mimetype: contentType }, buffer: source, key });
+    } finally {
+      source.destroy();
+      await closed;
+    }
 
     const image = await prisma.image.create({
       data: {
-        key: uniqueKey,
-        filename: req.file.originalname || "image",
-        contentType: req.file.mimetype,
-        size: Number(req.file.size),
-        status: "PENDING",
-        rotation: edits.rotation,
-        width: edits.width,
-        height: edits.height,
-        sharpness: edits.sharpness,
-        exportFormat: edits.exportFormat,
-        exportQuality: edits.exportQuality,
-        grayscale: edits.grayscale,
-        blur: edits.blur,
-        brightness: edits.brightness,
-        contrast: edits.contrast,
-        flipHorizontal: edits.flipHorizontal,
-        flipVertical: edits.flipVertical,
-        ownerId: req.user?.id || null,
-        versions: {
-          create: {
-            type: "original",
-            key: original.key,
-            url: createSignedImageUrl(original.key),
-          },
-        },
+        ...edits,
+        width,
+        height,
+        key,
+        filename,
+        contentType,
+        size: req.file.size,
+        ownerId: req.clerkUserId,
+        versions: { create: { type: "original", key, url: key } },
       },
+      select: { id: true, status: true },
     });
 
-    const queued = await sendToQueue({
-      imageId: image.id,
-      key: image.key,
-      type: "image-edit",
-    });
+    let queued = false;
+    try {
+      queued = await sendToQueue({ imageId: image.id, type: "image-edit" });
+    } catch (error) {
+      console.warn("Image dispatch deferred:", image.id, error.code || error.name);
+    }
 
-    res.status(202).json({
-      message: queued
-        ? "Image uploaded. Processing has started."
-        : "Image uploaded. RabbitMQ is not connected, so processing is pending.",
+    return res.status(202).json({
+      message: queued ? "Image queued for processing." : "Image accepted and waiting for dispatch.",
       imageId: image.id,
       status: image.status,
       queued,
       statusUrl: `/image/status/${image.id}`,
     });
   } catch (error) {
-    console.error("Upload error:", error);
-    res.status(500).json({
-      error: "File upload failed",
-      details: error.message,
-      code: error.code || "UNKNOWN_ERROR",
-    });
+    if (error instanceof ImageUploadError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+
+    console.error("Image upload failed:", error.code || error.name);
+    return res.status(500).json({ error: "Could not accept the image." });
   } finally {
-    if (req.file?.path && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
+    try {
+      await unlink(req.file.path);
+    } catch (error) {
+      if (error.code !== "ENOENT") console.error("Could not remove temporary image:", error.code);
     }
   }
 }

@@ -1,113 +1,70 @@
 import express from "express";
 import multer from "multer";
-import dotenv from "dotenv";
-import { Signup } from "./contollers/auth/signup.js";
-import { SignIn } from "./contollers/auth/signin.js";
-import { Upload } from "./contollers/Images/UploadImage.js";
-import s3 from "./storage.js";
-import { connectRabbitMQ } from "./utils/rabbitmq.js";
-import prisma from "./lib/prisma.js";
+import "dotenv/config";
 import { clerkMiddleware } from "@clerk/express";
 import cors from "cors";
+import { Signup } from "./contollers/auth/signup.js";
+import { SignIn } from "./contollers/auth/signin.js";
+import { requireUserSession } from "./contollers/auth/session.js";
+import { Upload } from "./contollers/Images/UploadImage.js";
+import { ReadImageStatus } from "./contollers/Images/ReadImageStatus.js";
+import { IMAGE_UPLOAD_LIMITS } from "./contollers/Images/imageValidation.js";
+import { connectRabbitMQ } from "./utils/rabbitmq.js";
 
-// Load environment variables
-dotenv.config();
 const app = express();
-const upload = multer({ dest: "uploads/" });
+const port = Number(process.env.PORT || 3000);
+const frontendOrigins = (process.env.FRONTEND_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+if (frontendOrigins.length === 0) {
+  frontendOrigins.push(
+    "http://localhost:5173",
+    "https://pixeled.nikunjkr1752003.workers.dev",
+  );
+}
 
-app.use(
-  cors({
-    origin: [
-      "http://localhost:5173",
-      "https://pixeled.nikunjkr1752003.workers.dev",
-    ],
-    credentials: true,
-  }),
-);
-app.use(express.json());
-// server.js
-app.use(
-  clerkMiddleware({
-    // Tells Clerk to extract the JWT from the Authorization header
-    // in addition to (or instead of) cookies
-    authorizedParties: ["https://pixeled.nikunjkr1752003.workers.dev"],
-  }),
-);
+const upload = multer({ dest: "uploads/", limits: IMAGE_UPLOAD_LIMITS });
+const clerkSession = clerkMiddleware({ authorizedParties: frontendOrigins });
+const authenticated = [clerkSession, requireUserSession];
 
-app.use(express.urlencoded({ extended: true })); // For parsing form data
+app.use(cors({ origin: frontendOrigins, credentials: true }));
 
-app.get("/", (req, res) => {
+app.get("/", (_req, res) => {
   res.status(200).json({ message: "Hey" });
 });
 
-app.post("/signup", Signup);
-app.post("/signin", SignIn);
+app.post("/signup", authenticated, express.json(), Signup);
+app.post("/signin", authenticated, express.json(), SignIn);
+app.post("/upload", authenticated, upload.single("image"), Upload);
+app.get("/image/status/:id", authenticated, ReadImageStatus);
 
-app.post("/upload", upload.single("image"), Upload);
-app.get("/image/status/:id", async (req, res) => {
-  try {
-    const image = await prisma.image.findUnique({
-      where: { id: req.params.id },
-      include: {
-        versions: {
-          orderBy: { createdAt: "desc" },
-        },
-      },
-    });
-
-    if (!image) {
-      return res.status(404).json({ error: "Image not found" });
-    }
-
-    const edited = image.versions.find((version) => version.type === "edited");
-    const downloadUrl = edited
-      ? s3.getSignedUrl("getObject", {
-          Bucket: process.env.FILEBASE_BUCKET || "pixeled",
-          Key: edited.key,
-          Expires: 3600 * 24,
-        })
-      : null;
-
-    res.json({
-      imageId: image.id,
-      status: image.status,
-      downloadUrl,
-      key: edited?.key || null,
-      filename: image.filename,
-      exportFormat: image.exportFormat,
-    });
-  } catch (err) {
-    console.error("Error reading image status:", err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get("/image/:key", async (req, res) => {
-  try {
-    const { key } = req.params;
-    const params = {
-      Bucket: process.env.FILEBASE_BUCKET || "pixeled",
-      Key: key,
-      Expires: 300,
-    };
-    const url = s3.getSignedUrl("getObject", params);
-    console.log("Generated URL:", url);
-    res.json({ signedUrl: url });
-  } catch (err) {
-    console.error("Error generating pre-signed URL:", err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Simple health/info route for video feature (backend)
-app.get("/video", (req, res) => {
+app.get("/video", (_req, res) => {
   res.status(200).json({
-    message:
-      "Video route is active. Use the frontend at /video to convert videos in-browser.",
+    message: "Use /editor/video in the frontend to convert videos in-browser.",
   });
 });
 
-app.listen("3000", async () => {
-  console.log(`Server started at http://localhost:3000`);
-  await connectRabbitMQ(); // connect when server starts
+app.use((error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+
+  if (error instanceof multer.MulterError) {
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ error: "The image exceeds 50 MiB." });
+    }
+    return res.status(400).json({ error: "Invalid image upload fields." });
+  }
+  if (error.status === 400 || error.status === 413) {
+    return res.status(error.status).json({ error: "Invalid request body." });
+  }
+
+  console.error("API request failed:", error.code || error.name);
+  return res.status(500).json({ error: "The request could not be completed." });
+});
+
+app.listen(port, () => {
+  console.log(`Server listening on port ${port}`);
+  void connectRabbitMQ().catch((error) => {
+    console.error("Initial RabbitMQ connection failed:", error.code || error.name);
+  });
 });
