@@ -17,6 +17,12 @@ For an existing database created outside Prisma Migrate, inspect its schema and 
 - Run the episode worker continuously to process queued jobs and delete expired media. Free projects retain media for one day, paid projects for 30 days. `EPISODE_DAILY_TRIAL_LIMIT` defaults to 25 attempted renders. `EPISODE_PRIORITY_SCHEDULING=true` lets the dispatcher prefer paid work waiting in the database once there is real queue contention.
 - Configure `VITE_CLERK_PUBLISHABLE_KEY` and `VITE_API_BASE_URL` at frontend build time under `frontend/vite-project`.
 
+## Video Studio cloud export
+
+Deploy the migration and update the episode worker before enabling `VIDEO_STUDIO_CLOUD_ENABLED=true` on the API. The existing `EPISODE_ENABLED=true` setting, private multipart storage, and continuously running episode worker are also required. Cloud WebM requires FFmpeg with VP9 (`libvpx-vp9`) and Opus (`libopus`) alongside the existing H.264/AAC and libass support.
+
+The free launch allowance covers two attempted Video Studio exports per account in a rolling 24-hour window. Set `VIDEO_STUDIO_DAILY_RENDER_LIMIT` to cap attempts across accounts (default 15). A Studio export accepts one SDR source up to 250 MiB or ten minutes and produces up to three minutes from four clips. Studio-source projects expire after 24 hours. Episode packs continue to use the existing Episode Studio access and billing rules.
+
 ## Stripe
 
 Set `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_CREATOR_PRICE_ID`, and `STRIPE_TOPUP_PRICE_ID` on the API. Configure a $15 USD monthly Creator price and a $9 USD one-time price for 60 credits. Use separate secrets and prices for test and live modes. Enable the customer portal.

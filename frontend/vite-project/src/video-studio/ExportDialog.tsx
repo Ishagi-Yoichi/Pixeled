@@ -3,6 +3,7 @@ import { Check, Download, Film, HardDriveDownload, X, Zap } from 'lucide-react';
 import { SECOND, formatTime, outputDimensions, ratioFor, segmentsFor, type Asset, type Recipe } from './recipe';
 import type { ExportKind, ExportOptions } from './protocol';
 import { createMediaClient, type MediaClient } from './workerClient';
+import { CloudExport, type CloudSession } from './CloudExport';
 
 type Picker = (options: { suggestedName: string }) => Promise<FileSystemFileHandle>;
 const formats: Record<ExportKind, string> = { mp4: 'MP4 · H.264 / AAC', webm: 'WebM', png: 'PNG · Current frame', gif: 'GIF · Short loop', wav: 'WAV · Audio only' };
@@ -21,8 +22,9 @@ function forClip(recipe: Recipe, id?: string) {
   };
 }
 
-export function ExportDialog({ initialFormat, small, recipe, assets, selected, time, allow1080, close }: {
-  initialFormat: ExportKind; small: boolean; recipe: Recipe; assets: Asset[]; selected?: string; time: number; allow1080: boolean; close: () => void;
+export function ExportDialog({ initialFormat, small, recipe, assets, selected, time, allow1080, cloudSession, close }: {
+  initialFormat: ExportKind; small: boolean; recipe: Recipe; assets: Asset[]; selected?: string; time: number; allow1080: boolean;
+  cloudSession: CloudSession; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const active = useRef<MediaClient | undefined>(undefined);
@@ -37,6 +39,8 @@ export function ExportDialog({ initialFormat, small, recipe, assets, selected, t
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [download, setDownload] = useState('');
+  const [cloud, setCloud] = useState(false);
+  const [cloudBusy, setCloudBusy] = useState(false);
   const [eligibility, setEligibility] = useState<{ allowed: boolean; reason?: string } | null>(null);
   const selection = forClip(recipe, scope === 'clip' ? selected : undefined);
   const total = segmentsFor(selection.recipe.clips).at(-1)?.end ?? 0;
@@ -122,14 +126,14 @@ export function ExportDialog({ initialFormat, small, recipe, assets, selected, t
   }
 
   const busy = Boolean(progress);
-  const blocked = busy || gifTooLong || (exportMode === 'lossless' && !eligibility?.allowed);
-  return <dialog ref={dialog} className="vs-export" onCancel={(event) => { event.preventDefault(); if (busy) cancel(); else close(); }}
-    onClick={(event) => { if (event.target === dialog.current && !busy) close(); }}>
+  const blocked = busy || cloudBusy || gifTooLong || (exportMode === 'lossless' && !eligibility?.allowed);
+  return <dialog ref={dialog} className="vs-export" onCancel={(event) => { event.preventDefault(); if (busy) cancel(); else if (!cloudBusy) close(); }}
+    onClick={(event) => { if (event.target === dialog.current && !busy && !cloudBusy) close(); }}>
     <div className="vs-export-panel">
       <header><div><span className="vs-eyebrow">LOCAL EXPORT</span><h2>Export sequence</h2></div>
-        <button type="button" title="Close export" aria-label="Close export" onClick={close} disabled={busy}><X size={20} /></button>
+        <button type="button" title="Close export" aria-label="Close export" onClick={close} disabled={busy || cloudBusy}><X size={20} /></button>
       </header>
-      <fieldset disabled={busy}>
+      <fieldset disabled={busy || cloudBusy}>
         <div className="vs-pair">
           <label className="vs-field"><span>Format</span><select value={format} onChange={(event) => {
             setFormat(event.currentTarget.value as ExportKind); setEligibility(null); setStatus(''); setDownload(''); setError('');
@@ -164,6 +168,11 @@ export function ExportDialog({ initialFormat, small, recipe, assets, selected, t
         {progress.fraction !== undefined && <small>{Math.floor(progress.fraction * 100)}%</small>}
       </div>}
       {status && <p className="vs-export-note" role="status">{status}{download && <a href={download} download={filename}>Download again</a>}</p>}
+      <button className="vs-cloud-toggle" type="button" aria-expanded={cloud} disabled={busy || cloudBusy} onClick={() => setCloud(!cloud)}>
+        {cloud ? 'Hide cloud options' : error ? 'Try cloud rendering' : 'Cloud export or Episode Studio'}
+      </button>
+      {cloud && <CloudExport key={[scope, format, resolution, preset].join(':')} recipe={selection.recipe} assets={assets}
+        options={options} session={cloudSession} onBusy={setCloudBusy} />}
       <footer>
         {busy ? <button onClick={cancel}>Cancel export</button> : <>
           {picker && (video || format === 'wav') && <button disabled={blocked} onClick={() => void run(true)}><HardDriveDownload size={17} /> Save to disk</button>}

@@ -11,6 +11,7 @@ import { EpisodeError } from "../services/episodeSpec.js";
 import { finalizeEpisodeCredits, lockEpisodeBilling } from "../services/episodeBilling.js";
 import { downloadSource, saveOutput } from "../services/episodeStorage.js";
 import { probeSource, renderClip } from "../services/nativeVideo.js";
+import { renderStudioVideo } from "../services/nativeStudioVideo.js";
 import { consumeQueue, publishToQueue } from "../utils/rabbitmq.js";
 import { runEpisodeRetention } from "./episodeRetention.js";
 
@@ -164,6 +165,27 @@ async function runRender(render, token, directory, signal) {
   const transferSignal = () => AbortSignal.any([signal, AbortSignal.timeout(TRANSFER_TIMEOUT_MS)]);
   await downloadSource(project, path.join(directory, source), transferSignal());
   const sourceInfo = await probeSource(directory, source, maxSourceSeconds, signal);
+  const prefix = project.sourceKey.slice(0, project.sourceKey.lastIndexOf("/") + 1);
+  if (render.kind === "studio") {
+    let written = Promise.resolve();
+    let latest = 5;
+    let pending = false;
+    const report = (ratio) => {
+      latest = Math.floor(5 + ratio * 84);
+      if (pending) return;
+      pending = true;
+      written = persistProgress(id, token, latest).catch((error) => {
+        console.warn("Studio progress update failed:", id, error.code || error.name);
+      }).finally(() => { pending = false; });
+    };
+    let output;
+    try { output = await renderStudioVideo({ directory, source, sourceInfo, spec: render.studioSpec, signal, report }); }
+    finally { await written; }
+    if (!(await persistProgress(id, token, 92)).count) return null;
+    const key = `${prefix}renders/${id}/${token}/${output.name}`;
+    await saveOutput(path.join(directory, output.name), key, output.contentType, transferSignal());
+    return [{ ...output, key }];
+  }
   const files = [];
   const total = clips.length * formats.length;
   let completed = 0;
@@ -189,7 +211,6 @@ async function runRender(render, token, directory, signal) {
   }
 
   await assemblePack(directory, files, signal);
-  const prefix = project.sourceKey.slice(0, project.sourceKey.lastIndexOf("/") + 1);
   const outputs = [];
   for (const { name, contentType } of [...files, ARCHIVE]) {
     signal.throwIfAborted();
