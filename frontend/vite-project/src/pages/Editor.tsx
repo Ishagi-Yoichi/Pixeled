@@ -200,16 +200,15 @@ export default function EditorPage() {
               </div>
 
               <h2 className="mt-8 text-3xl font-bold tracking-tight">
-                Image Editor
+                Image Studio
               </h2>
 
               <p className="mt-4 text-zinc-400 leading-relaxed">
-                Resize, rotate, enhance quality, and convert image formats with
-                a minimal editing experience designed for speed and clarity.
+                Grade color, refine crops, compose typography, and export image batches on your device.
               </p>
 
               <div className="mt-8 flex flex-wrap gap-2">
-                {["Resize", "Rotate", "Enhance", "Format Convert"].map(
+                {["Tone Curves", "Crop & Transform", "Layers", "Batch Export"].map(
                   (item) => (
                     <span
                       key={item}
@@ -242,7 +241,7 @@ export default function EditorPage() {
                     transition-all duration-300
                   "
                 >
-                  Open Image Editor
+                  Open Image Studio
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </Link>

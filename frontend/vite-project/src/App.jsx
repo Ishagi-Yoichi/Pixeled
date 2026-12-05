@@ -13,7 +13,9 @@ import NotFound from "./pages/NotFound.tsx";
 import ProtectedRoute from "../components/ProtectedRoute.tsx";
 
 const queryClient = new QueryClient();
-const ImageEditor = lazy(() => import("./pages/ImageEditor.tsx"));
+const ImageEditor = lazy(() => typeof OffscreenCanvas === "function" && typeof createImageBitmap === "function"
+  ? import("./image-studio/ImageStudio.tsx")
+  : import("./pages/ImageEditor.tsx"));
 const EpisodeStudio = lazy(() => import("./pages/EpisodeStudio.tsx"));
 const VideoEditor = lazy(async () => ({
   default: (await import("./pages/VideoEditor.tsx")).VideoEditor,
@@ -33,7 +35,7 @@ const App = () => (
             path="/editor/image"
             element={
               <ProtectedRoute>
-                <Suspense fallback={<p role="status">Loading image editor…</p>}>
+                <Suspense fallback={<p role="status">Loading Image Studio…</p>}>
                   <ImageEditor />
                 </Suspense>
               </ProtectedRoute>
