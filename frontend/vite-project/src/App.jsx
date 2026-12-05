@@ -13,9 +13,10 @@ import NotFound from "./pages/NotFound.tsx";
 import ProtectedRoute from "../components/ProtectedRoute.tsx";
 
 const queryClient = new QueryClient();
-const ImageEditor = lazy(() => typeof OffscreenCanvas === "function" && typeof createImageBitmap === "function"
-  ? import("./image-studio/ImageStudio.tsx")
-  : import("./pages/ImageEditor.tsx"));
+const ImageEditor =
+  typeof OffscreenCanvas === "function" && typeof createImageBitmap === "function"
+    ? lazy(() => import("./image-studio/ImageStudio.tsx"))
+    : lazy(() => import("./pages/ImageEditor.tsx"));
 const EpisodeStudio = lazy(() => import("./pages/EpisodeStudio.tsx"));
 const VideoEditor = lazy(async () => ({
   default: (await import("./pages/VideoEditor.tsx")).VideoEditor,
