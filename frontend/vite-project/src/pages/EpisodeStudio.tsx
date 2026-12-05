@@ -3,8 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowDownToLine, ArrowLeft, Clapperboard, Plus, RefreshCw, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
-import { apiRequest } from "../lib/api";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { EPISODE_MAX_BYTES as maxBytes, episodeJson as json, episodePost as post, episodeSourceType as sourceType,
+  sendEpisodeParts as sendParts, type EpisodePart as Part } from "../lib/episodeUploads";
+import { readEpisodeHandoff, type EpisodeHandoff } from "../lib/episodeHandoff";
 
 const outputFormats = ["vertical", "square", "landscape"] as const;
 type Format = typeof outputFormats[number];
@@ -12,6 +14,7 @@ type RenderStatus = "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED" | "CANCELE
 type Output = { name: string; contentType: string };
 type Render = {
   id: string;
+  kind?: "episode" | "studio";
   status: RenderStatus;
   progress: number;
   error: string | null;
@@ -31,8 +34,6 @@ type Project = {
 };
 type Template = { id: string; name: string; showName: string; accent: string };
 type Billing = { paid: boolean; balance: number; trialAvailable: boolean };
-type Part = { start: number; end: number; url: string };
-type Token = () => Promise<string | null>;
 type Caption = { start: number; end: number; text: string };
 type Clip = { start: number; end: number; title: string; crop: number; captions: Caption[] };
 type DraftCaption = { id: string; start: string; end: string; text: string };
@@ -50,7 +51,6 @@ type RenderRequest = {
   templateId?: string;
 };
 
-const maxBytes = 250 * 1024 * 1024;
 const field = "w-full rounded-lg border border-white/12 bg-zinc-950 px-3 py-2 text-sm text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400";
 const panel = "rounded-2xl border border-white/10 bg-zinc-900/70 p-5 sm:p-6";
 const secondary = "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-white/12 px-3 text-sm font-semibold text-zinc-200 hover:bg-white/8 disabled:cursor-not-allowed disabled:opacity-50";
@@ -61,111 +61,6 @@ const statusLabel: Record<RenderStatus, string> = { PENDING: "Queued", PROCESSIN
 const active = (render?: Render) => render?.status === "PENDING" || render?.status === "PROCESSING";
 const message = (error: unknown) => error instanceof Error ? error.message : "Something went wrong. Please try again.";
 const shortDate = (date: string) => new Date(date).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-
-async function json<T>(path: `/${string}`, getToken: Token, options?: RequestInit): Promise<T> {
-  const response = await apiRequest(path, getToken, options);
-  return response.json();
-}
-
-function post(data?: unknown, signal?: AbortSignal): RequestInit {
-  return {
-    method: "POST",
-    headers: data === undefined ? undefined : { "Content-Type": "application/json" },
-    body: data === undefined ? undefined : JSON.stringify(data),
-    signal,
-  };
-}
-
-function sourceType(file: File) {
-  const mime = { mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm" };
-  if (Object.values(mime).some((type) => type === file.type)) return file.type;
-  const extension = file.name.split(".").at(-1)?.toLowerCase() as keyof typeof mime;
-  return mime[extension];
-}
-
-function putPart(part: Part, blob: Blob, signal: AbortSignal, onProgress: (bytes: number) => void) {
-  return new Promise<void>((resolve, reject) => {
-    signal.throwIfAborted();
-    const xhr = new XMLHttpRequest();
-    const abort = () => xhr.abort();
-    const settle = (error?: Error) => {
-      signal.removeEventListener("abort", abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    try {
-      xhr.open("PUT", part.url);
-      xhr.timeout = 120_000;
-      xhr.upload.onprogress = (event) => onProgress(Math.min(event.loaded, blob.size));
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) settle();
-        else if (xhr.status === 401 || xhr.status === 403) {
-          settle(new Error("The upload link expired. Resume the upload to get fresh links."));
-        } else {
-          settle(Object.assign(new Error("Storage could not accept this part."), {
-            retryable: xhr.status === 408 || xhr.status === 429 || xhr.status >= 500,
-          }));
-        }
-      };
-      xhr.onerror = xhr.ontimeout = () => settle(Object.assign(
-        new Error("The upload connection was interrupted."), { retryable: true },
-      ));
-      xhr.onabort = () => settle(new DOMException("Upload paused.", "AbortError"));
-      signal.addEventListener("abort", abort, { once: true });
-      xhr.send(blob);
-    } catch (error) {
-      signal.removeEventListener("abort", abort);
-      reject(error);
-    }
-  });
-}
-
-async function sendParts(file: File, parts: Part[], signal: AbortSignal, report: (percent: number) => void) {
-  let end = 0;
-  for (const part of parts) {
-    if (part.start !== end || !Number.isSafeInteger(part.end) || part.end <= end || part.end > file.size) {
-      throw new Error("Storage returned invalid upload parts. Resume the upload to try again.");
-    }
-    end = part.end;
-  }
-  if (end !== file.size) throw new Error("Storage returned an incomplete set of upload parts.");
-
-  const sizes = parts.map(() => 0);
-  let nextPart = 0;
-  const controller = new AbortController();
-  const scopedSignal = AbortSignal.any([signal, controller.signal]);
-  const update = (index: number, bytes: number) => {
-    sizes[index] = bytes;
-    report(Math.min(100, Math.round(sizes.reduce((sum, value) => sum + value, 0) * 100 / file.size)));
-  };
-
-  async function uploader() {
-    while (nextPart < parts.length) {
-      const index = nextPart++;
-      const part = parts[index];
-      const blob = file.slice(part.start, part.end, "");
-      for (let attempt = 0; ; attempt += 1) {
-        scopedSignal.throwIfAborted();
-        try {
-          await putPart(part, blob, scopedSignal, (bytes) => update(index, bytes));
-          update(index, blob.size);
-          break;
-        } catch (error) {
-          if (scopedSignal.aborted || !(error as { retryable?: boolean }).retryable || attempt >= 2) throw error;
-          update(index, 0);
-          await new Promise((resolve) => window.setTimeout(resolve, 400 * 2 ** attempt));
-        }
-      }
-    }
-  }
-
-  try {
-    await Promise.all(Array.from({ length: Math.min(2, parts.length) }, uploader));
-  } catch (error) {
-    controller.abort();
-    throw error;
-  }
-}
 
 function LocalPreview({ file }: { file: File }) {
   const ref = useRef<HTMLVideoElement>(null);
@@ -292,15 +187,19 @@ function ClipFields({ clip, index, onChange, onRemove }: {
   </fieldset>;
 }
 
-function PackComposer({ paid, credits, blocked, templates, onSaveTemplate, onSubmit }: {
+function PackComposer({ paid, credits, blocked, templates, handoff, onSaveTemplate, onSubmit }: {
   paid: boolean;
   credits: number;
   blocked: boolean;
   templates: Template[];
+  handoff?: EpisodeHandoff;
   onSaveTemplate: (draft: Omit<Template, "id">) => Promise<Template>;
   onSubmit: (request: RenderRequest) => Promise<void>;
 }) {
-  const [clips, setClips] = useState<DraftClip[]>(() => [makeClip()]);
+  const [clips, setClips] = useState<DraftClip[]>(() => handoff ? handoff.clips.map((clip) => ({
+    ...clip, id: crypto.randomUUID(), start: String(clip.start), end: String(clip.end),
+    captions: clip.captions.map((cue) => ({ ...cue, id: crypto.randomUUID(), start: String(cue.start), end: String(cue.end) })),
+  })) : [makeClip()]);
   const [formats, setFormats] = useState<Format[]>(["vertical"]);
   const [templateId, setTemplate] = useState("");
   const [templateDraft, setTemplateDraft] = useState({ name: "", showName: "", accent: "#fbbf24" });
@@ -408,6 +307,7 @@ function PackComposer({ paid, credits, blocked, templates, onSaveTemplate, onSub
 export default function EpisodeStudio() {
   const { getToken, isLoaded, isSignedIn, userId } = useAuth();
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
   const [file, setFile] = useState<File | null>(null);
   const [title, setTitle] = useState("");
   const [preview, setPreview] = useState<{ projectId: string; file: File } | null>(null);
@@ -443,6 +343,7 @@ export default function EpisodeStudio() {
 
   const projects = projectQuery.data?.projects ?? [];
   const project = projects.find(({ id }) => id === search.get("project")) ?? projects[0];
+  const handoff = readEpisodeHandoff(location.state, project?.id, userId);
   const selected = project?.renders.find(({ id }) => id === search.get("render")) ?? project?.renders[0];
   const renderQuery = useQuery({
     queryKey: ["episode-render", userId, project?.id, selected?.id],
@@ -636,15 +537,18 @@ export default function EpisodeStudio() {
             {onScreen && <LocalPreview file={onScreen} />}
           </form>
 
-          {project?.sourceETag && billing && <PackComposer key={project.id} paid={billing.paid} credits={billing.balance}
-            blocked={!cloudAccess || activeCount >= limit} templates={templateQuery.data?.templates ?? []}
-            onSubmit={submitRender} onSaveTemplate={saveTemplate} />}
+          {project?.sourceETag && billing && <>
+            {handoff && <p className="text-sm text-amber-200" role="status">Video Studio cuts and compatible captions are ready to review.{!billing.paid && handoff.clips.length > 1 ? " The episode trial uses the first clip." : ""}</p>}
+            <PackComposer key={project.id} paid={billing.paid} credits={billing.balance} handoff={handoff}
+              blocked={!cloudAccess || activeCount >= limit} templates={templateQuery.data?.templates ?? []}
+              onSubmit={submitRender} onSaveTemplate={saveTemplate} />
+          </>}
           {activeCount >= limit && <p className="text-sm text-zinc-400">You have {activeCount} active {activeCount === 1 ? "render" : "renders"}. Wait for one to finish or cancel it to submit another.</p>}
 
           {render && <section className={panel} aria-labelledby="render-title">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 id="render-title" className="text-xl font-bold">Render status</h2>
+                <h2 id="render-title" className="text-xl font-bold">{render.kind === "studio" ? "Video Studio cloud export" : "Render status"}</h2>
                 <p className="mt-1 text-sm text-zinc-400">{statusLabel[render.status]} · {render.resolution}p · {shortDate(render.createdAt)}</p>
               </div>
               {active(render) && <button type="button" className={secondary} disabled={Boolean(busyAction)} onClick={() => void useRender("cancel")}>{busyAction === "cancel" ? "Canceling…" : "Cancel render"}</button>}
@@ -684,7 +588,7 @@ export default function EpisodeStudio() {
               {project.renders.map((item) => <li key={item.id}>
                 <button type="button" className="w-full rounded px-2 py-2 text-left text-sm text-zinc-300 hover:bg-white/8 aria-[current=true]:bg-amber-400/12 aria-[current=true]:text-amber-200"
                   aria-current={render?.id === item.id ? "true" : undefined} onClick={() => choose(project.id, item.id)}>
-                  {statusLabel[item.status]} · {shortDate(item.createdAt)}
+                  {item.kind === "studio" ? "Video Studio · " : ""}{statusLabel[item.status]} · {shortDate(item.createdAt)}
                 </button>
               </li>)}
             </ul>

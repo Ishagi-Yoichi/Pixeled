@@ -20,7 +20,7 @@ export async function probeSource(directory, filename, maxSeconds, signal) {
   try {
     const { stdout } = await exec(ffprobe(), [
       "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", sourceFormats,
-      "-show_entries", "format=format_name,duration:stream=index,codec_type,width,height,color_transfer:stream_disposition=attached_pic",
+      "-show_entries", "format=format_name,duration:stream=index,codec_type,width,height,color_transfer,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation",
       "-of", "json", filename,
     ], { cwd: directory, timeout: 30_000, maxBuffer: 512 * 1024, signal });
     info = JSON.parse(stdout);
@@ -40,7 +40,12 @@ export async function probeSource(directory, filename, maxSeconds, signal) {
   if (["smpte2084", "arib-std-b67"].includes(video.color_transfer)) {
     throw new EpisodeError("Convert the source to SDR before uploading.");
   }
-  return { duration, videoStream: video.index };
+  const [sarWidth, sarHeight] = (video.sample_aspect_ratio ?? "1:1").split(":").map(Number);
+  const sampleAspect = sarWidth > 0 && sarHeight > 0 ? sarWidth / sarHeight : 1;
+  const sourceRotation = video.side_data_list?.find(({ rotation }) => Number.isFinite(rotation))?.rotation ?? 0;
+  const rotated = Math.round(sourceRotation / 90) % 2 !== 0;
+  const audioStream = info.streams.find((stream) => stream.codec_type === "audio")?.index;
+  return { duration, videoStream: video.index, audioStream, width: video.width, height: video.height, sampleAspect, rotated };
 }
 
 function srtTime(seconds) {

@@ -5,6 +5,7 @@ import {
   EpisodeError, MAX_SOURCE_SECONDS, MAX_TRIAL_SOURCE_SECONDS, parseEpisodeSource, parseRender, parseTemplate, renderCreditCost,
 } from "../services/episodeSpec.js";
 import { abortUpload, beginUpload, finishUpload, signOutput, uploadParts } from "../services/episodeStorage.js";
+import { STUDIO_LIMITS, parseStudioRender, studioEnabled, studioQuota } from "../services/studioVideoSpec.js";
 import {
   EpisodeBillingError, finalizeEpisodeCredits, lockEpisodeBilling, readEpisodeBilling, reserveEpisodeCredits,
 } from "../services/episodeBilling.js";
@@ -13,7 +14,7 @@ const dayMs = 24 * 60 * 60 * 1000;
 const active = ["PENDING", "PROCESSING"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const renderSelection = {
-  id: true, status: true, progress: true, error: true, clips: true, formats: true,
+  id: true, kind: true, status: true, progress: true, error: true, clips: true, formats: true,
   credits: true, createdAt: true, resolution: true,
 };
 const projectSelection = {
@@ -71,37 +72,69 @@ episodeRouter.get("/projects", handle(async (req, res) => {
   return res.json({ projects });
 }));
 
-episodeRouter.post("/projects", handle(async (req, res) => {
+function requireStudio() {
+  if (!studioEnabled()) throw new EpisodeError("Video Studio cloud exports are currently unavailable.", 503);
+}
+
+episodeRouter.get("/studio/access", handle(async (req, res) => {
+  requireStudio();
+  return res.json({ limits: STUDIO_LIMITS, remaining: await studioQuota(prisma, req.clerkUserId) });
+}));
+
+async function createSource(req, res, studio) {
+  if (studio) requireStudio();
   const source = parseEpisodeSource(req.body ?? {});
-  const id = randomUUID();
+  const id = studio ? req.body.id : randomUUID();
+  if (typeof id !== "string" || !uuid.test(id)) throw new EpisodeError("A source request ID is required.");
   const sourceKey = `episodes/${id}/source`;
   const project = await prisma.$transaction(async (tx) => {
     await lockEpisodeBilling(tx, req.clerkUserId);
+    if (studio) {
+      const existing = await tx.episodeProject.findFirst({ where: { id, ownerId: req.clerkUserId } });
+      if (existing) {
+        if (existing.expiresAt <= new Date()) throw new EpisodeError("This upload has expired. Start a new upload.", 410);
+        if (existing.size !== source.size || existing.contentType !== source.contentType) {
+          throw new EpisodeError("Choose the same source file to resume the upload.", 409);
+        }
+        return existing;
+      }
+    }
     const access = await readEpisodeBilling(tx, req.clerkUserId);
-    requireCloudAccess(access);
+    if (!studio) requireCloudAccess(access);
     const recent = await tx.episodeProject.count({
       where: { ownerId: req.clerkUserId, createdAt: { gte: new Date(Date.now() - dayMs) } },
     });
     if (recent >= (access.paid ? 10 : 3)) throw new EpisodeError("Daily source upload limit reached.", 429);
     return tx.episodeProject.create({
       data: { ...source, id, sourceKey, ownerId: req.clerkUserId,
-        expiresAt: new Date(Date.now() + dayMs * (access.paid ? 30 : 1)) },
+        expiresAt: new Date(Date.now() + dayMs * (!studio && access.paid ? 30 : 1)) },
     });
   });
-  const uploadId = await beginUpload(sourceKey, source.contentType);
+  if (project.sourceETag) return res.json({ id, parts: [], ready: true });
+  if (project.uploadId) return res.json({ id, parts: await uploadParts(project, true) });
+  const uploadId = await beginUpload(project.sourceKey, source.contentType);
+  let assigned;
   try {
-    await prisma.episodeProject.update({ where: { id }, data: { uploadId } });
+    assigned = await prisma.episodeProject.updateMany({ where: { id, uploadId: null, sourceETag: null }, data: { uploadId } });
   } catch (error) {
     await abortUpload({ ...project, uploadId }).catch(() => {});
     throw error;
   }
+  if (!assigned.count) {
+    await abortUpload({ ...project, uploadId }).catch(() => {});
+    const resumed = await prisma.episodeProject.findUniqueOrThrow({ where: { id } });
+    return resumed.sourceETag ? res.json({ id, parts: [], ready: true }) : res.json({ id, parts: await uploadParts(resumed, true) });
+  }
   return res.status(201).json({ id, parts: await uploadParts({ ...project, uploadId }) });
-}));
+}
+
+episodeRouter.post("/projects", handle((req, res) => createSource(req, res, false)));
+episodeRouter.post("/studio/projects", handle((req, res) => createSource(req, res, true)));
 
 episodeRouter.get("/projects/:projectId/parts", handle(async (req, res) => {
   const project = await ownedProject(req);
   if (!project.uploadId) throw new EpisodeError("There is no active upload for this source.", 409);
-  return res.json({ parts: await uploadParts(project) });
+  return res.json({ parts: await uploadParts(project, true) });
 }));
 
 episodeRouter.post("/projects/:projectId/complete", handle(async (req, res) => {
@@ -158,7 +191,10 @@ episodeRouter.post("/projects/:projectId/renders", handle(async (req, res) => {
     await lockEpisodeBilling(tx, ownerId);
     const existing = await tx.episodeRender.findUnique({ where: { projectId_requestId: { projectId: project.id, requestId } },
       select: renderSelection });
-    if (existing) return existing;
+    if (existing) {
+      if (existing.kind !== "episode") throw new EpisodeError("The request ID is already in use.", 409);
+      return existing;
+    }
     const access = await readEpisodeBilling(tx, ownerId);
     requireCloudAccess(access);
     const inFlight = await tx.episodeRender.count({
@@ -200,6 +236,36 @@ episodeRouter.post("/projects/:projectId/renders", handle(async (req, res) => {
       });
     }
     return created;
+  });
+  return res.status(202).json(render);
+}));
+
+episodeRouter.post("/projects/:projectId/studio-renders", handle(async (req, res) => {
+  requireStudio();
+  const project = await ownedProject(req);
+  if (!project.sourceETag) throw new EpisodeError("Finish uploading the source before rendering.", 409);
+  if (project.expiresAt.getTime() - Date.now() < 30 * 60_000) throw new EpisodeError("Upload the source again to create a new export.", 409);
+  const requestId = req.body?.requestId;
+  if (typeof requestId !== "string" || !uuid.test(requestId)) throw new EpisodeError("A render request ID is required.");
+  const studioSpec = parseStudioRender(req.body?.spec);
+  const render = await prisma.$transaction(async (tx) => {
+    const ownerId = req.clerkUserId;
+    await lockEpisodeBilling(tx, ownerId);
+    const existing = await tx.episodeRender.findUnique({ where: { projectId_requestId: { projectId: project.id, requestId } }, select: renderSelection });
+    if (existing) {
+      if (existing.kind !== "studio") throw new EpisodeError("The request ID is already in use.", 409);
+      return existing;
+    }
+    if (await tx.episodeRender.count({ where: { project: { ownerId }, status: { in: active } } })) {
+      throw new EpisodeError("Wait for the active render to finish.", 409);
+    }
+    await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('pixeled-video-studio-admission'), 0)`;
+    if (await studioQuota(tx, ownerId) < 1) throw new EpisodeError("Today's free cloud allowance has been used.", 429);
+    return tx.episodeRender.create({
+      data: { projectId: project.id, requestId, kind: "studio", studioSpec, clips: [], formats: [], template: {},
+        resolution: studioSpec.resolution, maxSourceSeconds: STUDIO_LIMITS.sourceSeconds, credits: 0 },
+      select: renderSelection,
+    });
   });
   return res.status(202).json(render);
 }));

@@ -3,6 +3,7 @@ import { ArrowLeft, CircleHelp, Download, Film, FolderOpen, Grid2X2, PanelRight,
 import { Link, useSearchParams } from 'react-router-dom';
 import { useStudioEntitlements } from '../config/features';
 import { ExportDialog } from './ExportDialog';
+import type { CloudSession } from './CloudExport';
 import { Inspector, TOOLS, type Tool } from './Inspector';
 import { Timeline } from './Timeline';
 import { useTimelineHistory } from './history';
@@ -37,6 +38,7 @@ export default function VideoStudio() {
   const [exporting, setExporting] = useState<{ format: ExportKind; small: boolean; time: number } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const captions = useRef<HTMLInputElement>(null);
+  const cloudSession = useRef<CloudSession>(new Map());
   const video = useRef<HTMLVideoElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const importClient = useRef<ReturnType<typeof createMediaClient> | undefined>(undefined);
@@ -310,6 +312,6 @@ export default function VideoStudio() {
       } catch { setNotice('The caption file could not be read.'); }
     }} />
     {exporting && <ExportDialog initialFormat={exporting.format} small={exporting.small} time={exporting.time} recipe={recipe}
-      assets={allAssets} selected={selected?.clip.id} allow1080={entitlement('videoExport1080').allowed} close={() => setExporting(null)} />}
+      assets={allAssets} selected={selected?.clip.id} allow1080={entitlement('videoExport1080').allowed} cloudSession={cloudSession.current} close={() => setExporting(null)} />}
   </main>;
 }

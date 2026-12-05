@@ -115,6 +115,8 @@ model EpisodeRender {
   projectId          String
   project            EpisodeProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
   requestId          String
+  kind               String         @default("episode")
+  studioSpec         Json?
   status             EpisodeStatus  @default(PENDING)
   clips              Json
   formats            Json
@@ -134,6 +136,7 @@ model EpisodeRender {
   @@unique([projectId, requestId])
   @@index([projectId, createdAt])
   @@index([status, nextDispatchAt])
+  @@index([kind, createdAt])
 }
 
 model EpisodeBillingAccount {

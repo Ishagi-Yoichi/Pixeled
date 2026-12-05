@@ -366,6 +366,14 @@
 .vs-export-progress { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; }
 .vs-export-progress progress { width: 100%; grid-row: 2; grid-column: 1 / -1; height: 7px; accent-color: var(--vs-gold); }
 .vs-export-progress small { font-variant-numeric: tabular-nums; }
+.vs-cloud-toggle { margin: 8px 0 2px; text-decoration: underline; text-underline-offset: 3px; color: var(--vs-gold); }
+.vs-cloud { display: grid; gap: 8px; margin-top: 9px; padding: 11px; border: 1px solid #343742; border-radius: 7px; color: var(--vs-muted); }
+.vs-cloud h3 { display: flex; align-items: center; gap: 7px; color: var(--vs-ink); font-weight: 740; }
+.vs-cloud a, .vs-cloud button { display: inline-flex; align-items: center; gap: 4px; text-decoration: underline; text-underline-offset: 3px; color: var(--vs-gold); }
+.vs-cloud-actions, .vs-cloud-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.vs-cloud-result { border-top: 1px solid #343742; padding-top: 7px; }
+.vs-cloud-result progress { flex: 1; min-width: 55px; accent-color: var(--vs-gold); }
+.vs-cloud-result a { flex-basis: 100%; }
 @media (max-width: 900px) {
   .vs-body.vs-drawer-open { grid-template-columns: 52px minmax(0, 1fr) 245px; }
   .vs-mode button { font-size: 12px; }

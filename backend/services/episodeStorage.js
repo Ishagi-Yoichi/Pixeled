@@ -46,10 +46,15 @@ export async function beginUpload(sourceKey, contentType) {
   return response.UploadId;
 }
 
-export async function uploadParts(project) {
+export async function uploadParts(project, resume = false) {
   const expiresIn = Math.min(UPLOAD_URL_SECONDS, Math.floor((project.expiresAt.getTime() - Date.now()) / 1000));
   if (expiresIn < 1) throw new EpisodeError("The upload has expired.", 410);
   const count = Math.ceil(project.size / MULTIPART_SIZE);
+  const completed = new Map();
+  if (resume) {
+    const { Parts = [] } = await client().send(new ListPartsCommand(multipart(project)));
+    for (const part of Parts) if (part.ETag) completed.set(part.PartNumber, part.Size);
+  }
   return Promise.all(Array.from({ length: count }, async (_, i) => {
     const start = i * MULTIPART_SIZE;
     const end = Math.min(project.size, start + MULTIPART_SIZE);
@@ -57,7 +62,7 @@ export async function uploadParts(project) {
     const command = new UploadPartCommand({
       ...multipart(project), PartNumber: partNumber, ContentLength: end - start,
     });
-    return { start, end, url: await getSignedUrl(client(), command, {
+    return { start, end, uploaded: completed.get(partNumber) === end - start, url: await getSignedUrl(client(), command, {
       expiresIn, signableHeaders: new Set(["content-length"]),
     }) };
   }));
