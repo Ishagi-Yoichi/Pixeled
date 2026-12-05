@@ -10,13 +10,13 @@ const features = [
   },
   {
     icon: Focus,
-    title: "Interactive image preview",
-    description: "Check rotation, resize, and visual adjustments before exporting.",
+    title: "Image Studio",
+    description: "Edit curves, mix color, crop precisely, and compose layered images with live previews.",
   },
   {
     icon: CheckCircle,
-    title: "Cloud image export",
-    description: "Sign in and download the processed image as JPEG, PNG, or WebP.",
+    title: "Local image export",
+    description: "Export PNG, JPEG, WebP, AVIF, or ICO and apply the same recipe to a batch.",
   },
 ];
 
