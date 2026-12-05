@@ -20,6 +20,14 @@ export const FEATURES = {
   batch: { tier: "pro", label: "Batch export" },
   export: { tier: "free", label: "Image export" },
   export4k: { tier: "pro", label: "4K export" },
+  videoTrim: { tier: "free", label: "Video trim and split" },
+  videoFraming: { tier: "free", label: "Video framing" },
+  videoAudio: { tier: "free", label: "Video audio tools" },
+  videoConvert: { tier: "free", label: "Video conversion and compression" },
+  videoLooks: { tier: "pro", label: "Video film looks" },
+  videoOverlays: { tier: "pro", label: "Video overlays" },
+  videoCaptions: { tier: "pro", label: "Video captions" },
+  videoExport1080: { tier: "pro", label: "1080p local video export" },
 } as const;
 
 export type FeatureKey = keyof typeof FEATURES;
